@@ -24,6 +24,7 @@
 #include "Inc/KDTree.hpp"
 #include <cmath>
 #include <limits>
+#include <utility>
 
 /************************************
  * PRIVATE FUNCTIONS
@@ -47,7 +48,7 @@ KDTree& Tree(uint8_t caseIndex, bool after)
 				for (uint16_t i = 0; i < count; i++) {
 					points.push_back({rows[i].altitude, rows[i].velocity, rows[i].acceleration});
 				}
-				trees[c][phase] = KDTree(points);
+				trees[c][phase] = KDTree(std::move(points));
 			}
 		}
 		built = true;
@@ -130,12 +131,12 @@ void LegacyGains(const float vector1[3], const float vector2[3], const float X_i
 }
 
 /**
- * @brief Legacy HALO::findNearestScenarios: nearest point of every case (KD-tree), Euclidean
- *        distance, the two lowest kept (legacy loop: strict <, starting from int max)
+ * @brief Legacy HALO::findNearestScenarios: nearest point of every case (KD-tree), squared
+ *        Euclidean distance, the two lowest kept (legacy loop: strict <, starting from float max)
  */
 struct Nearest
 {
-	float distances[SCENARIO_COUNT];
+	float dist2[SCENARIO_COUNT];
 	std::array<float, 3> point[SCENARIO_COUNT];
 	size_t index[SCENARIO_COUNT];
 	int lowest;
@@ -145,7 +146,7 @@ struct Nearest
 void FindNearest(const std::array<float, 3>& measurement, bool afterApogee, int8_t excludedCase, Nearest& n)
 {
 	for (uint8_t s = 0; s < SCENARIO_COUNT; s++) {
-		n.distances[s] = std::numeric_limits<float>::max();
+		n.dist2[s] = std::numeric_limits<float>::max();
 		n.index[s] = 0;
 		n.point[s] = {0.0f, 0.0f, 0.0f};
 		if (static_cast<int8_t>(s) == excludedCase) {
@@ -154,23 +155,24 @@ void FindNearest(const std::array<float, 3>& measurement, bool afterApogee, int8
 		const pointIndex result = Tree(s, afterApogee).nearest_pointIndex(measurement);
 		n.point[s] = result.first;
 		n.index[s] = result.second;
-		n.distances[s] = std::sqrt(std::pow(measurement[0] - n.point[s][0], 2) +
-								   std::pow(measurement[1] - n.point[s][1], 2) +
-								   std::pow(measurement[2] - n.point[s][2], 2));
+		const float d0 = measurement[0] - n.point[s][0];
+		const float d1 = measurement[1] - n.point[s][1];
+		const float d2 = measurement[2] - n.point[s][2];
+		n.dist2[s] = d0 * d0 + d1 * d1 + d2 * d2;
 	}
 
-	float lowestDistance = std::numeric_limits<int>::max();
-	float secondLowestDistance = std::numeric_limits<int>::max();
+	float lowestDistance = std::numeric_limits<float>::max();
+	float secondLowestDistance = std::numeric_limits<float>::max();
 	n.lowest = 0;
 	n.secondLowest = 0;
 	for (int s = 0; s < SCENARIO_COUNT; s++) {
-		if (n.distances[s] < lowestDistance) {
+		if (n.dist2[s] < lowestDistance) {
 			secondLowestDistance = lowestDistance;
 			n.secondLowest = n.lowest;
-			lowestDistance = n.distances[s];
+			lowestDistance = n.dist2[s];
 			n.lowest = s;
-		} else if (n.distances[s] < secondLowestDistance) {
-			secondLowestDistance = n.distances[s];
+		} else if (n.dist2[s] < secondLowestDistance) {
+			secondLowestDistance = n.dist2[s];
 			n.secondLowest = s;
 		}
 	}
@@ -268,8 +270,8 @@ ScenarioMatch ScenarioModel::Match(float altitude, float velocity, float acceler
 	FindNearest(measurement, afterApogee, excludedCase, n);
 	const int lowestDistanceIndex = n.lowest;
 	const int secondLowestDistanceIndex = n.secondLowest;
-	const float lowestDistance = n.distances[lowestDistanceIndex];
-	const float secondLowestDistance = n.distances[secondLowestDistanceIndex];
+	const float lowestDistance = std::sqrt(n.dist2[lowestDistanceIndex]);
+	const float secondLowestDistance = std::sqrt(n.dist2[secondLowestDistanceIndex]);
 
 	// Legacy gains between the two nearest points, used on the acceleration axis
 	const float* v1 = n.point[lowestDistanceIndex].data();
@@ -363,6 +365,6 @@ void ScenarioModel::Distances(float altitude, float velocity, float acceleration
 	Nearest n;
 	FindNearest({altitude, velocity, acceleration}, afterApogee, excludedCase, n);
 	for (uint8_t s = 0; s < SCENARIO_COUNT; s++) {
-		out[s] = n.distances[s];
+		out[s] = std::sqrt(n.dist2[s]);
 	}
 }

@@ -8,139 +8,139 @@
 /// more queries than the original, namely finding all points at a distance
 /// smaller than some given distance to a point.
 
+#include "Inc/KDTree.hpp"
+
 #include <algorithm>
-#include <cassert>
-#include <cmath>
-#include <functional>
 #include <iterator>
-#include <limits>
-#include <memory>
 #include <vector>
 
-#include "Inc/KDTree.hpp"	// changes from Legacy/KDTree.cpp: include path, KDNode() below
+namespace {
 
-// FIX (not in Legacy/KDTree.cpp): empty branches point at this default node (leaf_), and the search
-// measures it like a real point. Legacy left x / index uninitialised, so leftover memory could win
-// the search and return a made-up point with a garbage index. Infinitely far: it never wins
-KDNode::KDNode()
-    : index{0},
-      x{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(),
-        std::numeric_limits<float>::infinity()} {}
-
-KDNode::KDNode(std::array<float, 3> const& pt, size_t const& idx_,
-               KDNodePtr const& left_, KDNodePtr const& right_) {
-  x = pt;
-  index = idx_;
-  left = left_;
-  right = right_;
+inline float dist2(const float a[3], std::array<float, 3> const& b) {
+  const float dx0 = a[0] - b[0];
+  const float dx1 = a[1] - b[1];
+  const float dx2 = a[2] - b[2];
+  return dx0 * dx0 + dx1 * dx1 + dx2 * dx2;
 }
 
-KDNode::KDNode(pointIndex const& pi, KDNodePtr const& left_,
-               KDNodePtr const& right_) {
-  x = pi.first;
-  index = pi.second;
-  left = left_;
-  right = right_;
-}
-
-KDNode::~KDNode() = default;
-
-float KDNode::coord(size_t const& idx) { return x.at(idx); }
-KDNode::operator std::array<float, 3>() { return x; }
-KDNode::operator size_t() { return index; }
-KDNode::operator pointIndex() { return std::make_pair(x, index); }
-
-KDNodePtr NewKDNodePtr() {
-  KDNodePtr mynode = std::make_shared<KDNode>();
-  return mynode;
-}
-
-inline float dist2(std::array<float, 3> const& a, std::array<float, 3> const& b) {
-  float distc = 0.0f;
-  for (size_t i = 0; i < 3; ++i) {
-    float di = a[i] - b[i];
-    distc += di * di;
-  }
-  return distc;
-}
-
-inline float dist2(KDNodePtr const& a, KDNodePtr const& b) {
-  return dist2(a->x, b->x);
-}
-
-comparer::comparer(size_t idx_) : idx{idx_} {}
-
-inline bool comparer::compare_idx(pointIndex const& a, pointIndex const& b) {
-  return (a.first.at(idx) < b.first.at(idx));
-}
-
-inline void sort_on_idx(pointIndexArr::iterator const& begin,
-                        pointIndexArr::iterator const& end, size_t idx) {
-  comparer comp(idx);
-  comp.idx = idx;
-
-  using std::placeholders::_1;
-  using std::placeholders::_2;
-
-  std::nth_element(begin, begin + std::distance(begin, end) / 2, end,
-                   std::bind(&comparer::compare_idx, comp, _1, _2));
-}
-
-namespace detail {
-inline bool compare_node_distance(std::pair<KDNodePtr, float> a,
-                                  std::pair<KDNodePtr, float> b) {
+inline bool compare_node_distance(std::pair<int32_t, float> const& a,
+                                  std::pair<int32_t, float> const& b) {
   return a.second < b.second;
 }
-}  // namespace detail
 
-// using std::vector<std::array<float, 3>> = std::vector<std::array<float, 3>>;
+}  // namespace
 
-KDNodePtr KDTree::make_tree(pointIndexArr::iterator const& begin,
-                            pointIndexArr::iterator const& end,
-                            size_t const& level) {
-  if (begin == end) {
-    return leaf_;  // empty tree
+int32_t KDTree::build_tree_(pointIndexArr::iterator begin,
+                            pointIndexArr::iterator end, uint8_t axis) {
+  auto const num_points = std::distance(begin, end);
+  if (num_points <= 0) {
+    return -1;
   }
 
-  assert(std::distance(begin, end) > 0);
+  auto const middle = begin + num_points / 2;
+  std::nth_element(begin, middle, end,
+                   [axis](const pointIndex& a, const pointIndex& b) {
+                     return a.first[axis] < b.first[axis];
+                   });
 
-  size_t const dim = begin->first.size();
-  sort_on_idx(begin, end, level);
+  const int32_t node_idx = static_cast<int32_t>(nodes_.size());
+  nodes_.push_back(FlatKDNode{
+      {middle->first[0], middle->first[1], middle->first[2]},
+      static_cast<uint32_t>(middle->second),
+      -1,
+      -1});
 
-  auto const num_points = std::distance(begin, end);
-  auto const middle{std::next(begin, num_points / 2)};
-
-  size_t const next_level{(level + 1) % dim};
-  KDNodePtr const left{make_tree(begin, middle, next_level)};
-  KDNodePtr const right{make_tree(std::next(middle), end, next_level)};
-  return std::make_shared<KDNode>(*middle, left, right);
+  const uint8_t next_axis = (axis == 2) ? 0 : static_cast<uint8_t>(axis + 1);
+  const int32_t left_idx = build_tree_(begin, middle, next_axis);
+  const int32_t right_idx = build_tree_(middle + 1, end, next_axis);
+  nodes_[static_cast<size_t>(node_idx)].left = left_idx;
+  nodes_[static_cast<size_t>(node_idx)].right = right_idx;
+  return node_idx;
 }
 
-KDTree::KDTree(std::vector<std::array<float, 3>> point_array)
-    : leaf_{std::make_shared<KDNode>()} {
-  pointIndexArr arr;
-  for (size_t i = 0; i < point_array.size(); i++) {
-    arr.emplace_back(point_array.at(i), i);
+KDTree::KDTree(std::vector<std::array<float, 3>> point_array) {
+  if (point_array.empty()) {
+    return;
   }
-  root_ = KDTree::make_tree(arr.begin(), arr.end(), 0 /* level */);
+  pointIndexArr arr;
+  arr.reserve(point_array.size());
+  for (size_t i = 0; i < point_array.size(); ++i) {
+    arr.emplace_back(point_array[i], i);
+  }
+  nodes_.reserve(point_array.size());
+  build_tree_(arr.begin(), arr.end(), 0);
+}
+
+int32_t KDTree::nearest_node_(std::array<float, 3> const& pt) {
+  if (nodes_.empty()) {
+    return -1;
+  }
+
+  int32_t best_idx = (last_nearest_idx_ >= 0) ? last_nearest_idx_ : 0;
+  float best_dist2 = dist2(nodes_[static_cast<size_t>(best_idx)].x, pt);
+
+  struct StackEntry {
+    int32_t node;
+    uint8_t axis;
+    float plane_dist2;
+  };
+  StackEntry stack[64];
+  int top = 0;
+  stack[top++] = {0, 0, 0.0f};
+
+  while (top > 0) {
+    const StackEntry entry = stack[--top];
+    if (entry.plane_dist2 >= best_dist2) {
+      continue;
+    }
+
+    int32_t cur = entry.node;
+    uint8_t axis = entry.axis;
+    while (cur != -1) {
+      const FlatKDNode& n = nodes_[static_cast<size_t>(cur)];
+      const float dx0 = n.x[0] - pt[0];
+      const float dx1 = n.x[1] - pt[1];
+      const float dx2 = n.x[2] - pt[2];
+      const float d2 = dx0 * dx0 + dx1 * dx1 + dx2 * dx2;
+
+      if (d2 < best_dist2) {
+        best_dist2 = d2;
+        best_idx = cur;
+      }
+
+      const float diff = n.x[axis] - pt[axis];
+      const float diff2 = diff * diff;
+      const int32_t close = (diff > 0.0f) ? n.left : n.right;
+      const int32_t far = (diff > 0.0f) ? n.right : n.left;
+      const uint8_t next_axis = (axis == 2) ? 0 : static_cast<uint8_t>(axis + 1);
+
+      if (far != -1 && diff2 < best_dist2 && top < 64) {
+        stack[top++] = {far, next_axis, diff2};
+      }
+
+      cur = close;
+      axis = next_axis;
+    }
+  }
+
+  last_nearest_idx_ = best_idx;
+  return best_idx;
 }
 
 void KDTree::node_query_(
-    KDNodePtr const& branch, std::array<float, 3> const& pt, size_t const& level,
-    size_t const& num_nearest,
-    std::vector<std::pair<KDNodePtr, float>>& k_nearest_buffer) {
-  if (!branch) {
+    int32_t branch, std::array<float, 3> const& pt, uint8_t axis,
+    size_t num_nearest,
+    std::vector<std::pair<int32_t, float>>& k_nearest_buffer) const {
+  if (branch < 0) {
     return;
   }
-  knearest_(branch, pt, level, num_nearest, k_nearest_buffer);
+  knearest_(branch, pt, axis, num_nearest, k_nearest_buffer);
 
-  // x array in branch is null when called, find out why!!!!
-  float const dl = dist2(branch->x, pt);
-  if (!branch) return;
+  float const dl = dist2(nodes_[static_cast<size_t>(branch)].x, pt);
   auto const node_distance = std::make_pair(branch, dl);
   auto const insert_it =
       std::upper_bound(k_nearest_buffer.begin(), k_nearest_buffer.end(),
-                       node_distance, detail::compare_node_distance);
+                       node_distance, compare_node_distance);
   if (insert_it != k_nearest_buffer.end() ||
       k_nearest_buffer.size() < num_nearest) {
     k_nearest_buffer.insert(insert_it, node_distance);
@@ -151,160 +151,154 @@ void KDTree::node_query_(
 }
 
 void KDTree::knearest_(
-    KDNodePtr const& branch, std::array<float, 3> const& pt, size_t const& level,
-    size_t const& num_nearest,
-    std::vector<std::pair<KDNodePtr, float>>& k_nearest_buffer) {
-  if (!branch) return;
+    int32_t branch, std::array<float, 3> const& pt, uint8_t axis,
+    size_t num_nearest,
+    std::vector<std::pair<int32_t, float>>& k_nearest_buffer) const {
+  if (branch < 0) {
+    return;
+  }
 
-  std::array<float,3> branch_pt = static_cast<std::array<float,3>>(*branch);
-  size_t dim = branch_pt.size();
-  assert(dim != 0);
-  assert(dim == pt.size());
-
-  float const dx = branch_pt.at(level) - pt.at(level);
+  FlatKDNode const& n = nodes_[static_cast<size_t>(branch)];
+  float const dx = n.x[axis] - pt[axis];
   float const dx2 = dx * dx;
 
-  // select which branch makes sense to check
-  KDNodePtr const close_branch = (dx > 0) ? branch->left : branch->right;
-  KDNodePtr const far_branch = (dx > 0) ? branch->right : branch->left;
+  int32_t const close_branch = (dx > 0.0f) ? n.left : n.right;
+  int32_t const far_branch = (dx > 0.0f) ? n.right : n.left;
 
-  size_t const next_level = (level + 1) % dim;
-  node_query_(close_branch, pt, next_level, num_nearest, k_nearest_buffer);
+  uint8_t const next_axis = (axis == 2) ? 0 : static_cast<uint8_t>(axis + 1);
+  node_query_(close_branch, pt, next_axis, num_nearest, k_nearest_buffer);
 
-  // only check the other branch if it makes sense to do so
-  if (dx2 < k_nearest_buffer.back().second ||
-      k_nearest_buffer.size() < num_nearest) {
-    node_query_(far_branch, pt, next_level, num_nearest, k_nearest_buffer);
+  if (k_nearest_buffer.size() < num_nearest ||
+      dx2 < k_nearest_buffer.back().second) {
+    node_query_(far_branch, pt, next_axis, num_nearest, k_nearest_buffer);
   }
-};
-
-// default caller
-KDNodePtr KDTree::nearest_(std::array<float, 3> const& pt) {
-  size_t level = 0;
-  std::vector<std::pair<KDNodePtr, float>> k_buffer{};
-
-
-  if (last_nearest_) {
-    k_buffer.emplace_back(last_nearest_, dist2(last_nearest_->x, pt));
-  } else {
-    k_buffer.emplace_back(root_, dist2(root_->x, pt));
-  }
-
-  knearest_(root_,    // beginning of tree
-            pt,       // point we are querying
-            level,    // start from level 0
-            1,        // number of nearest neighbours to return in k_buffer
-            k_buffer  // list of k nearest neigbours (to be filled)
-  );
-  if (k_buffer.size() > 0) {
-    last_nearest_ = k_buffer.front().first;
-    return last_nearest_;
-  }
-  return nullptr;
-};
+}
 
 std::array<float, 3> KDTree::nearest_point(std::array<float, 3> const& pt) {
-  return static_cast<std::array<float, 3>>(*nearest_(pt));
+  const int32_t idx = nearest_node_(pt);
+  if (idx < 0) {
+    return std::array<float, 3>{};
+  }
+  const FlatKDNode& n = nodes_[static_cast<size_t>(idx)];
+  return {n.x[0], n.x[1], n.x[2]};
 }
 
 size_t KDTree::nearest_index(std::array<float, 3> const& pt) {
-  return static_cast<size_t>(*nearest_(pt));
+  const int32_t idx = nearest_node_(pt);
+  if (idx < 0) {
+    return 0;
+  }
+  return static_cast<size_t>(nodes_[static_cast<size_t>(idx)].index);
 }
 
 pointIndex KDTree::nearest_pointIndex(std::array<float, 3> const& pt) {
-  KDNodePtr Nearest = nearest_(pt);
-  return static_cast<pointIndex>(*Nearest);
+  const int32_t idx = nearest_node_(pt);
+  if (idx < 0) {
+    return pointIndex{{}, 0};
+  }
+  const FlatKDNode& n = nodes_[static_cast<size_t>(idx)];
+  return {std::array<float, 3>{n.x[0], n.x[1], n.x[2]},
+          static_cast<size_t>(n.index)};
 }
 
 pointIndexArr KDTree::nearest_pointIndices(std::array<float, 3> const& pt,
                                            size_t const& num_nearest) {
-  size_t level = 0;
-  std::vector<std::pair<KDNodePtr, float>> k_buffer{};
-  k_buffer.emplace_back(root_, dist2(root_->x, pt));
+  if (nodes_.empty() || num_nearest == 0) {
+    return {};
+  }
 
-  knearest_(root_,        // beginning of tree
-            pt,           // point we are querying
-            level,        // start from level 0
-            num_nearest,  // number of nearest neighbours to return in k_buffer
-            k_buffer);    // list of k nearest neigbours (to be filled)
-  pointIndexArr output{num_nearest};
-  std::transform(k_buffer.begin(), k_buffer.end(), output.begin(),
-                 [](auto const& nodeptr_dist) {
-                   return static_cast<pointIndex>(*(nodeptr_dist.first));
-                 });
+  std::vector<std::pair<int32_t, float>> k_buffer;
+  k_buffer.reserve(num_nearest + 1);
+  k_buffer.emplace_back(0, dist2(nodes_[0].x, pt));
+
+  knearest_(0, pt, 0, num_nearest, k_buffer);
+
+  pointIndexArr output;
+  output.reserve(k_buffer.size());
+  for (auto const& entry : k_buffer) {
+    FlatKDNode const& n = nodes_[static_cast<size_t>(entry.first)];
+    output.emplace_back(std::array<float, 3>{n.x[0], n.x[1], n.x[2]},
+                        static_cast<size_t>(n.index));
+  }
   return output;
 }
 
 std::vector<std::array<float, 3>> KDTree::nearest_points(
     std::array<float, 3> const& pt, size_t const& num_nearest) {
-  auto const k_nearest{nearest_pointIndices(pt, num_nearest)};
-  std::vector<std::array<float, 3>> k_nearest_points{k_nearest.size()};
-  std::transform(k_nearest.begin(), k_nearest.end(), k_nearest_points.begin(),
-                 [](pointIndex const& x) { return x.first; });
+  auto const k_nearest = nearest_pointIndices(pt, num_nearest);
+  std::vector<std::array<float, 3>> k_nearest_points;
+  k_nearest_points.reserve(k_nearest.size());
+  for (pointIndex const& item : k_nearest) {
+    k_nearest_points.push_back(item.first);
+  }
   return k_nearest_points;
 }
 
 indexArr KDTree::nearest_indices(std::array<float, 3> const& pt,
                                  size_t const& num_nearest) {
-  auto const k_nearest{nearest_pointIndices(pt, num_nearest)};
-  indexArr k_nearest_indices{k_nearest.size()};
-  std::transform(k_nearest.begin(), k_nearest.end(), k_nearest_indices.begin(),
-                 [](pointIndex const& x) { return x.second; });
+  auto const k_nearest = nearest_pointIndices(pt, num_nearest);
+  indexArr k_nearest_indices;
+  k_nearest_indices.reserve(k_nearest.size());
+  for (pointIndex const& item : k_nearest) {
+    k_nearest_indices.push_back(item.second);
+  }
   return k_nearest_indices;
 }
 
-void KDTree::neighborhood_(KDNodePtr const& branch,
-                           std::array<float, 3> const& pt, float const& rad2,
-                           size_t const& level, pointIndexArr& nbh) {
-  if (!branch) return;
-    // branch has no point, means it is a leaf,
-    // no points to add
+void KDTree::neighborhood_(int32_t branch, std::array<float, 3> const& pt,
+                           float rad2, uint8_t axis,
+                           pointIndexArr& nbh) const {
+  if (branch < 0) {
+    return;
+  }
 
-
-  size_t const dim = pt.size();
-
-  float const d = dist2(branch->x, pt);
-  float const dx =
-      static_cast<std::array<float, 3>>(*branch).at(level) - pt.at(level);
+  FlatKDNode const& n = nodes_[static_cast<size_t>(branch)];
+  float const d = dist2(n.x, pt);
+  float const dx = n.x[axis] - pt[axis];
   float const dx2 = dx * dx;
 
   if (d <= rad2) {
-    nbh.push_back(static_cast<pointIndex>(*branch));
+    nbh.emplace_back(std::array<float, 3>{n.x[0], n.x[1], n.x[2]},
+                     static_cast<size_t>(n.index));
   }
 
-  KDNodePtr const close_branch = (dx > 0) ? branch->left : branch->right;
-  KDNodePtr const far_branch = (dx > 0) ? branch->right : branch->left;
+  int32_t const close_branch = (dx > 0.0f) ? n.left : n.right;
+  int32_t const far_branch = (dx > 0.0f) ? n.right : n.left;
 
-  size_t const next_level{(level + 1) % dim};
-  neighborhood_(close_branch, pt, rad2, next_level, nbh);
+  uint8_t const next_axis = (axis == 2) ? 0 : static_cast<uint8_t>(axis + 1);
+  neighborhood_(close_branch, pt, rad2, next_axis, nbh);
   if (dx2 < rad2) {
-    neighborhood_(far_branch, pt, rad2, next_level, nbh);
+    neighborhood_(far_branch, pt, rad2, next_axis, nbh);
   }
 }
 
 pointIndexArr KDTree::neighborhood(std::array<float, 3> const& pt,
                                    float const& rad) {
   pointIndexArr nbh;
-  neighborhood_(root_, pt, rad * rad, /*level*/ 0, nbh);
+  if (!nodes_.empty()) {
+    neighborhood_(0, pt, rad * rad, 0, nbh);
+  }
   return nbh;
 }
 
 std::vector<std::array<float, 3>> KDTree::neighborhood_points(
     std::array<float, 3> const& pt, float const& rad) {
-  auto nbh = std::make_shared<pointIndexArr>();
-  neighborhood_(root_, pt, rad * rad, /*level*/ 0, *nbh);
-  std::vector<std::array<float, 3>> nbhp(nbh->size());
-  auto const first = [](pointIndex const& x) { return x.first; };
-  std::transform(nbh->begin(), nbh->end(), nbhp.begin(), first);
+  pointIndexArr const nbh = neighborhood(pt, rad);
+  std::vector<std::array<float, 3>> nbhp;
+  nbhp.reserve(nbh.size());
+  for (pointIndex const& item : nbh) {
+    nbhp.push_back(item.first);
+  }
   return nbhp;
 }
 
 indexArr KDTree::neighborhood_indices(std::array<float, 3> const& pt,
                                       float const& rad) {
-  auto nbh = std::make_shared<pointIndexArr>();
-  neighborhood_(root_, pt, rad * rad, /*level*/ 0, *nbh);
-  indexArr nbhi(nbh->size());
-  auto const second = [](pointIndex const& x) { return x.second; };
-  std::transform(nbh->begin(), nbh->end(), nbhi.begin(), second);
+  pointIndexArr const nbh = neighborhood(pt, rad);
+  indexArr nbhi;
+  nbhi.reserve(nbh.size());
+  for (pointIndex const& item : nbh) {
+    nbhi.push_back(item.second);
+  }
   return nbhi;
 }

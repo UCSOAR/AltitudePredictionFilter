@@ -10,16 +10,8 @@
 #include "KDTree.hpp"
 #include <deque>
 
-#ifdef HOME
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Cholesky"
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Dense"
-#endif
-
-// away
-#ifndef HOME
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Cholesky"
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Dense"
-#endif
+#include <Eigen/Cholesky>
+#include <Eigen/Dense>
 
 using namespace Eigen;
 // #define LOGON

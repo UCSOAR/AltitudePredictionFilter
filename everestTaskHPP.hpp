@@ -16,19 +16,6 @@
 #include <iostream>
 #include <sstream>
 
-#ifdef HOME
-<<<<<<< Updated upstream
-#include "C:\Users\Harry\Desktop\SOAR\extra\HALO.hpp"
-    == == ==
-    =
-#include "C:\Users\harry\Desktop\soar\extra\HALO.hpp"
-        >>>>>>> Stashed changes
-#endif
-
-#ifndef HOME
-#include "C:\Users\harry\Desktop\soar\extra\HALO.hpp"
-#endif
-
 // Definitions
 // CHANGE
 #define SAMPLE_RATE (3)  // replace this with actual sample rate

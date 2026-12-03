@@ -7,15 +7,7 @@
 // #define LOGMETRICS
 #define TIMERON
 
-// home
-#ifdef HOME
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Dense"
-#endif
-
-// away
-#ifndef HOME
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Dense"
-#endif
+#include <Eigen/Dense>
 
 #ifndef HALO_CPP
 #define HALO_CPP

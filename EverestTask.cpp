@@ -1507,6 +1507,7 @@ float roundToDecimalPlaces(double value, int decimalPlaces) {
 }
 
 std::vector<float> EverestTask::QueueEverest(EverestTask* everest) {
+  std::vector<float> haloData;
   // run timer loop, at constant HALORefreshRate
   // uncomment for launch (without max time)
   // while(everest->timeEverest < 180){
@@ -1521,8 +1522,7 @@ std::vector<float> EverestTask::QueueEverest(EverestTask* everest) {
         everest->availableMeasurements[1] == 1 &&
         everest->availableMeasurements[2] == 1 &&
         everest->availableMeasurements[3] == 1) {
-      std::vector<float> haloData =
-          everest->EverestToHalo(everest->everestData, everest);
+      haloData = everest->EverestToHalo(everest->everestData, everest);
       // reset available measurements
       everest->availableMeasurements[0] = 0;
       everest->availableMeasurements[1] = 0;
@@ -1549,8 +1549,7 @@ std::vector<float> EverestTask::QueueEverest(EverestTask* everest) {
         everest->everestData.pressure2 = 0;
       }
 
-      std::vector<float> haloData =
-          everest->EverestToHalo(everest->everestData, everest);
+      haloData = everest->EverestToHalo(everest->everestData, everest);
 
       // reset available measurements
       everest->availableMeasurements[0] = 0;
@@ -1563,6 +1562,7 @@ std::vector<float> EverestTask::QueueEverest(EverestTask* everest) {
   oldTime = everest->timeEverest;
   everest->timeEverest += 1.0 / SAMPLE_RATE;
 
+  return haloData;
   // }
 }
 
@@ -1598,7 +1598,9 @@ int main() {
   std::clock_t start;
   float totalTime = 0;
 
-  for (int i = 0; i < taberLaunch.size(); i++) {
+  const size_t dataSize =
+      taberLaunch.size() < baroData.size() ? taberLaunch.size() : baroData.size();
+  for (size_t i = 0; i < dataSize; i++) {
     // Tokenize the line using strtok
     // Parse accelerometer readings (X, Y, Z)
     float time = taberLaunch[i][0];
@@ -1660,7 +1662,7 @@ int main() {
 
     totalTime += endTime - start;
 
-    if (i == taberLaunch.size() - 13) {
+    if (i + 1 == dataSize) {
       std::cout << "Overall time:\t\t\t\t\t\t\t\t\t"
                 << totalTime / (double)CLOCKS_PER_SEC << std::endl;
       break;

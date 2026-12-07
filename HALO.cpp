@@ -1,20 +1,23 @@
 #include "HALO.hpp"
 #include <fstream>
-#include "Data.cpp"
+#include "Data.hpp"
 #include <map>
+#include "SystemDefines.hpp"
+#include "UARTDriver.hpp"
 
 // #define LOGON
 // #define LOGMETRICS
-#define TIMERON
+// #define TIMERON
+// #define TESTING_BUILD
 
 // home
 #ifdef HOME
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Dense"
+#include "Eigen\Dense"
 #endif
 
 // away
 #ifndef HOME
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Dense"
+#include "Eigen\Dense"
 #endif
 
 #ifndef HALO_CPP
@@ -22,6 +25,7 @@
 #define REFRESH_RATE 3
 
 #define printf(...) ;
+// #define SOAR_PRINT(...) ;
 
 /* Constants for the UKF... do we ever use it?
 #define N 6
@@ -168,9 +172,12 @@ void HALO::stateUpdate() {
   MatrixXf R_GPS(OBSERVATION_DIMENSIONS, OBSERVATION_DIMENSIONS);
   R_GPS.setZero();
   R_GPS.block<3, 3>(0, 0) = this->R;  // original 3x3 R matrix
-  R_GPS(3, 3) =
-      25;  // dummy value for 5m std dev. low R for GPS means higher trust!
-
+  if (!gpsAvailable) {
+    R_GPS(3, 3) = 1e9;  // high noise when GPS is off or dead.
+  } else {
+    R_GPS(3, 3) =
+        25;  // dummy value for 5m std dev. low R for GPS means higher trust!
+  }
   // calculate the innovation covariance, measurement covariance
   MatrixXf Pz(OBSERVATION_DIMENSIONS, OBSERVATION_DIMENSIONS);
   Pz.setZero(OBSERVATION_DIMENSIONS, OBSERVATION_DIMENSIONS);
@@ -188,6 +195,22 @@ void HALO::stateUpdate() {
   K.setZero();
   K = Pxz * Pz.inverse();
 
+  SOAR_PRINT("  Pxz:\n");
+  for (int i = 0; i < Pxz.rows(); i++) {
+    for (int j = 0; j < Pxz.cols(); j++) {
+      SOAR_PRINT("Pxz(%d,%d) = %f  ", i, j, K(i, j));
+    }
+    SOAR_PRINT("\n");
+  }
+
+  SOAR_PRINT("Kalman Gain K:\n");
+  for (int i = 0; i < K.rows(); i++) {
+    for (int j = 0; j < K.cols(); j++) {
+      SOAR_PRINT("K(%d,%d) = %f  ", i, j, K(i, j));
+    }
+    SOAR_PRINT("\n");
+  }
+
 #if defined(LOGON) || defined(LOGMETRICS)
 
   if (kalmangains == NULL) {
@@ -199,11 +222,11 @@ void HALO::stateUpdate() {
     fprintf(stderr, "Errno: %d\n", errno);
     exit(1);
   }
+
   for (int rows = 0; rows < 3; rows++) {
     fprintf(kalmangains, "%f,%f,%f,%f,%f\n", time, K(rows, 0), K(rows, 1),
             K(rows, 2), K(rows, 3));
   }
-
 #endif
 
   bool kZero = false;
@@ -211,9 +234,12 @@ void HALO::stateUpdate() {
   for (int row = 0; row < 3; row++) {
     for (int col = 0; col < OBSERVATION_DIMENSIONS; col++) {
       if (std::isnan(K(row, col))) {
+        kZero = true;
+        K(row, col) = 0;
+
+#ifdef TESTING_BUILD
         FILE* log = fopen("log.txt", "a+");  // Open the file for appending or
                                              // create it if it doesn't exist
-        kZero = true;
 
         if (!log) {
           fprintf(stderr, "Error opening log.txt...exiting\n");
@@ -224,25 +250,26 @@ void HALO::stateUpdate() {
                 this->time);
 
         fclose(log);
-
-        K(row, col) = 0;
       }
+#endif
     }
   }
+}
 
-  if (kZero) {
-    FILE* log = fopen(
-        "log.txt",
-        "a+");  // Open the file for appending or create it if it doesn't exist
+#ifdef TESTING_BUILD
+if (kZero) {
+  FILE* log = fopen(
+      "log.txt",
+      "a+");  // Open the file for appending or create it if it doesn't exist
 
-    if (!log) {
-      fprintf(stderr, "Error opening log.txt...exiting\n");
-      exit(1);
-    }
-
-    fprintf(log, "\n");
-    fclose(log);
+  if (!log) {
+    fprintf(stderr, "Error opening log.txt...exiting\n");
+    exit(1);
   }
+
+  fprintf(log, "\n");
+  fclose(log);
+#endif
 
   VectorXf difference(OBSERVATION_DIMENSIONS, 1);
   difference.setZero();
@@ -255,6 +282,7 @@ void HALO::stateUpdate() {
   X0 = this->Xprediction + K * difference;
 
   if (std::isnan(X0(0)) || std::isnan(X0(1)) || std::isnan(X0(2))) {
+#ifdef TESTING_BUILD
     FILE* log = fopen(
         "log.txt",
         "a+");  // Open the file for appending or create it if it doesn't exist
@@ -269,10 +297,10 @@ void HALO::stateUpdate() {
             "Prediction as Estimation\n",
             this->time);
 
+    fclose(log);
+#endif
     // default to prediction
     X0 = this->Xprediction;
-
-    fclose(log);
   }
 
   // check and update before apogee bool
@@ -764,7 +792,7 @@ float HALO::euclideanDistance(const std::vector<float>& vec1,
 std::pair<std::vector<int>, std::vector<std::vector<float>>>
 HALO::findNearestScenarios(std::vector<Scenario>* scenarios,
                            VectorXf& measurement) {
-  std::vector<std::pair<float, std::pair<float, int>>> distances;
+  std::vector<std::pair<float, std::pair<int, int>>> distances;
   distances.reserve(scenarios->size());
   float minDistance = std::numeric_limits<float>::max();
   int i = 0;
@@ -847,7 +875,7 @@ HALO::findNearestScenarios(std::vector<Scenario>* scenarios,
 
     minDistance = euclideanDistance(vect.first, measurement);
 
-    lowestDistanceIndex = vect.second;
+    int currentLowestDistanceIndex = static_cast<int>(vect.second);
 
 #ifdef TIMERON
 
@@ -865,8 +893,9 @@ HALO::findNearestScenarios(std::vector<Scenario>* scenarios,
 #endif
 
     // pass index of scenario / struct
-    std::pair<float, std::pair<float, int>> vector = {
-        minDistance, {lowestDistanceIndex, (((scenarios->at(s)).name) - 1)}};
+    std::pair<float, std::pair<int, int>> vector = {
+        minDistance,
+        {currentLowestDistanceIndex, (((scenarios->at(s)).name) - 1)}};
     distances.push_back(vector);
 
 #ifdef TIMERON
@@ -893,9 +922,9 @@ HALO::findNearestScenarios(std::vector<Scenario>* scenarios,
 
 #endif
 
-  float lowestDistance = std::numeric_limits<int>::max();
+  float lowestDistance = std::numeric_limits<float>::max();
   int lowestDistanceIndex = 0;
-  float secondLowestDistance = std::numeric_limits<int>::max();
+  float secondLowestDistance = std::numeric_limits<float>::max();
   int secondLowestDistanceIndex = 0;
 
   for (size_t s = 0; s < scenarios->size(); s++) {
@@ -964,11 +993,17 @@ HALO::findNearestScenarios(std::vector<Scenario>* scenarios,
 
   // find current vector (by index) and future vector (by time)
   int indexFirst = distances[lowestDistanceIndex].second.first;
+
+  if (indexFirst < 0 || indexFirst >= 10000) {
+    SOAR_PRINT("indexFirst is garbage: %d\n", indexFirst);
+    return {};
+  }
+
   Scenario* scenario1 =
       &scenarios->at(distances[lowestDistanceIndex].second.second);
   std::vector<float> currentVector1 = scenario1->evaluateVectorAt(indexFirst);
-  float deltaTime = 1.0 / REFRESH_RATE;
   float nextTimeStep = currentVector1[3] + deltaTime;
+
   std::vector<float> futureVector1 =
       scenario1->evaluateVectorAtTime(nextTimeStep);
 
@@ -1367,6 +1402,7 @@ VectorXf HALO::dynamicModel(VectorXf& X) {
 
   // check if X is nan, if so default to static integration
   if (std::isnan(X(0)) || std::isnan(X(1)) || std::isnan(X(2))) {
+#ifdef TESTING_BUILD
     FILE* file = fopen((directoryPath + "/log.txt").c_str(), "a+");
     if (!file) {
       fprintf(stderr, "Error opening log.txt...exiting\n");
@@ -1375,11 +1411,12 @@ VectorXf HALO::dynamicModel(VectorXf& X) {
     fprintf(file, "At %f X is nan, defaulting to static integration\n",
             this->time);
     fclose(file);
+#endif
 
-    printf("X is nan, defaulting to static integration\n");
+    SOAR_PRINT("X is nan, defaulting to static integration\n");
 
-    float finalVelocity = X(1) + X(0) * ((float)1.0 / REFRESH_RATE);
-    float altitude = X(2) + (X(1) + finalVelocity) * (1.0 / REFRESH_RATE) / 2.0;
+    float finalVelocity = X(1) + X(0) * getDeltaTime();
+    float altitude = X(2) + (X(1) + finalVelocity) * getDeltaTime() / 2.0;
 
     Xprediction(0) = altitude;
     Xprediction(1) = finalVelocity;
@@ -1440,10 +1477,10 @@ VectorXf HALO::dynamicModelOnce(
             this->time);
     fclose(file);
 
-    printf("X is nan, defaulting to static integration\n");
+    SOAR_PRINT("X is nan, defaulting to static integration\n");
 
-    float finalVelocity = X(1) + X(0) * ((float)1.0 / REFRESH_RATE);
-    float altitude = X(2) + (X(1) + finalVelocity) * (1.0 / REFRESH_RATE) / 2.0;
+    float finalVelocity = X(1) + X(0) * getDeltaTime();
+    float altitude = X(2) + (X(1) + finalVelocity) * getDeltaTime() / 2.0;
 
     Xprediction(0) = altitude;
     Xprediction(1) = finalVelocity;
@@ -1581,7 +1618,8 @@ void HALO::initializeHALOWithQR(float initialAlt, HALO* halo, MatrixXf& Q,
 std::vector<float> HALO::Halo_Input(HALO* haloPointer, bool isInitialized,
                                     float eAccelerationZ, float eVelocity,
                                     float eAltitude, float gpsAltitude,
-                                    float time) {
+                                    float time, float deltaTime) {
+  setDeltaTime(deltaTime);
   std::vector<float> unitedStates = {0, 0, 0};
 
   if (isInitialized) {
@@ -1591,17 +1629,9 @@ std::vector<float> HALO::Halo_Input(HALO* haloPointer, bool isInitialized,
 
     // X0 = {eAltitude, eVelocity, eAccelerationZ};
     unitedStates = {haloPointer->X0[0], haloPointer->X0[1], haloPointer->X0[2]};
-
-    // predict 100 slices every 5 time slices.
-    int t = (int)floor(time);
-
-    if (t % 5 == 0 && t != lastTriggerTime) {
-      haloPointer->predictNStates(100);
-      lastTriggerTime = t;
-    }
   }
 
-  if (counter == 525) {
+  if (counter == 524) {
 #ifdef TIMERON
     std::cout << "Update time:\t\t\t\t\t\t\t\t\t\t"
               << haloPointer->updateTime.count() << std::endl;

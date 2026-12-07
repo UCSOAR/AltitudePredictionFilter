@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <ctime>
 #include <string.h>
-#include <direct.h>
+
 #include <cstdio>
 #include <cerrno>
 
@@ -11,10 +11,6 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
-
-#include "input_data.cpp"
-
-#include "gpsData.cpp"
 
 // #define LOGON
 // #define LOGMETRICS
@@ -26,13 +22,32 @@
 static FILE* everestGains = NULL;
 #endif
 
+#ifdef TEST_BUILD
+#include <direct.h>
+#include "input_data.cpp"
+#include "pre_flight_data.cpp"
+#include "gpsData.cpp"
+#endif
+
 FILE* haloFile;
 FILE* everestFile;
-int counterEverest = 0;
-IMUData avgIMU1Align = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-IMUData avgIMU2Align = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-int isAligned = 0;
 
+void EverestTask::initialize1(systemState& state) {
+  this->state.gain_IMU = 4 / 10.0;  // change to actual initial trusts
+  this->state.gain_Baro1 = 3 / 10.0;
+  state.gain_Baro2 = 3 / 10.0;
+
+  Kinematics.initialVelo = 0;
+  Kinematics.initialAlt = 0;
+  Kinematics.finalAltitude = 0;
+}
+
+Infusion* EverestTask::ExternalInitialize() {
+  initialize1(state);
+  return &madgwick;
+}
+
+#ifdef TEST_BUILD
 int openFiles() {
   // Define the directory path
   std::string directoryPath = "testSuite/results";
@@ -177,10 +192,13 @@ int openFiles() {
   return 0;
 }
 
+#endif
+
 /**
  * To run:  g++ Infusion.cpp EverestTask.cpp -o Everest
  *          ./Everest
  */
+
 using namespace std;
 
 // SETTINGS (mostly for debugging, keep default for run)
@@ -194,34 +212,8 @@ enum debug_level {
   HAL0 = 6,        // HALO
   Calibration = 7  // Calibration
 };
-bool isTared = false;
-debug_level debug = Calibration;
-bool firstSampleAfterCalibration = true;
-bool useSTD = false;
 
-// INTERNAL VARIABLES
-double theTime = CALIBRATION_TIME * RATE_BARO;
-float sum = 0;
-float pressureSum = 0;
-static float previousTimestamp = 0;
-bool haloInitialized = false;
-std::vector<float> sumZeroOffsetAccel;
-std::vector<float> sumZeroOffsetAccel2;
-std::vector<float> sumZeroOffsetGyro;
-std::vector<float> sumZeroOffsetGyro2;
-
-// Instantiate Everest
-madAhrs* ahrs;
-Infusion* infusion;
-
-EverestTask everest = EverestTask::getEverest();
-float oldTime = everest.timeEverest;
-HALO halo;
-kinematics* Kinematics = everest.getKinematics();  // tare to ground
-
-madAhrsFlags flags;
-madAhrsInternalStates internalStates;
-EverestData everestData;
+debug_level debug = ALL;
 
 /**
  * @brief Calls finalWrapper with data and alignment
@@ -248,7 +240,7 @@ float EverestTask::TaskWrapper(EverestData everestData,
  */
 void EverestTask::MadgwickSetup() {
   // Attaches Madgwick to Everest
-  infusion = everest.ExternalInitialize();
+  infusion = this->ExternalInitialize();
   ahrs = infusion->getMadAhrs();
 
   // Define calibration (replace with actual calibration data if available)
@@ -271,7 +263,7 @@ void EverestTask::MadgwickSetup() {
   // Initialise algorithms
   madOffset offset = infusion->getOffset();
 
-  infusion->madOffsetInitialise(&offset, SAMPLE_RATE);
+  infusion->madOffsetInitialise(&offset, REFRESH_RATE);
   infusion->madAhrsInitialise(ahrs);
 
   // Set AHRS algorithm settings
@@ -281,10 +273,13 @@ void EverestTask::MadgwickSetup() {
       2000.0f, /* replace this with actual gyroscope range in degrees/s */
       10.0f,
       10.0f,
-      5 * SAMPLE_RATE, /* 5 seconds */
+      5 * REFRESH_RATE, /* 5 seconds, we ought to use adaptive deltatime here.
+                         */
   };
 
   infusion->madAhrsSetSettings(ahrs, &settings);
+
+  madgwickInitialized = 1;
 }
 
 /**
@@ -292,10 +287,10 @@ void EverestTask::MadgwickSetup() {
  *       data to Madgwick
  *
  *      Internal
- * @param data IMUData struct
+ * @param data IMUData_Everest struct
  *
  */
-void EverestTask::MadgwickWrapper(IMUData data) {
+void EverestTask::MadgwickWrapper(IMUData_Everest data) {
   const float timestamp = data.time;
   madVector gyroscope = {data.gyroX, data.gyroY,
                          data.gyroZ};  // data in degrees/s
@@ -307,25 +302,31 @@ void EverestTask::MadgwickWrapper(IMUData data) {
   madOffset offset = infusion->getOffset();
   gyroscope = infusion->madOffsetUpdate(&offset, gyroscope);
 
-  // Calculate delta time (in seconds)
-  float deltaTime = (float)(timestamp - previousTimestamp);
-  previousTimestamp = timestamp;
   this->state.deltaTimeIMU = deltaTime;
 
   if (debug == Secondary || debug == ALL) {
-    printf(
+    SOAR_PRINT(
         "Averaged: (%.6f, %.6f, %.6f) deg/s, Accel: (%.6f, %.6f, %.6f)g Time: "
         "%f\n",
         data.gyroX, data.gyroY, data.gyroZ, data.accelX, data.accelY,
         data.accelZ, deltaTime);
-    printf("Mag: (%.6f, %.6f, %.6f) uT\n", mag.axis.x, mag.axis.y, mag.axis.z);
+    SOAR_PRINT("Mag: (%.6f, %.6f, %.6f) uT\n", mag.axis.x, mag.axis.y,
+               mag.axis.z);
   }
 
   // Update gyroscope AHRS algorithm
-  infusion->madAhrsUpdate(ahrs, gyroscope, accelerometer, mag, deltaTime);
+  if (mag.axis.x == 0.0f && mag.axis.y == 0.0f && mag.axis.z == 0.0f) {
+    infusion->madAhrsUpdateNoMagnetometer(ahrs, gyroscope, accelerometer,
+                                          deltaTime);
+  } else {
+    infusion->madAhrsUpdate(ahrs, gyroscope, accelerometer, mag, deltaTime);
+  }
 
   madEuler euler = infusion->getEuler(ahrs);
   madVector earth = infusion->madAhrsGetEarthAcceleration(ahrs);
+
+  SOAR_PRINT("EARTH XYZ (adjusted for gravity): %f %f %f\n", earth.axis.x,
+             earth.axis.y, earth.axis.z);
 
   internalStates = infusion->madAhrsGetInternalStates(infusion->getMadAhrs());
   flags = infusion->madAhrsGetFlags(infusion->getMadAhrs());
@@ -347,17 +348,17 @@ void EverestTask::MadgwickWrapper(IMUData data) {
   fprintf(everestFile, "\n");
 #endif
 
-  everest.state.earthAcceleration = earth.axis.z;
+  this->state.earthAcceleration = earth.axis.z;
 
   if (debug == Secondary || debug == ALL) {
-    printf("%f,%d,%.0f,%.0f,%d,%.0f,%d,%d,%d,%d\n",
-           internalStates.accelerationError,
-           internalStates.accelerometerIgnored,
-           internalStates.accelerationRecoveryTrigger,
-           internalStates.magneticError, internalStates.magnetometerIgnored,
-           internalStates.magneticRecoveryTrigger, flags.initialising,
-           flags.angularRateRecovery, flags.accelerationRecovery,
-           flags.magneticRecovery);
+    SOAR_PRINT("%f,%d,%.0f,%.0f,%d,%.0f,%d,%d,%d,%d\n",
+               internalStates.accelerationError,
+               internalStates.accelerometerIgnored,
+               internalStates.accelerationRecoveryTrigger,
+               internalStates.magneticError, internalStates.magnetometerIgnored,
+               internalStates.magneticRecoveryTrigger, flags.initialising,
+               flags.angularRateRecovery, flags.accelerationRecovery,
+               flags.magneticRecovery);
   }
 }
 
@@ -367,7 +368,8 @@ void EverestTask::MadgwickWrapper(IMUData data) {
  *
  *    Internal
  */
-void EverestTask::IMU_Update(const IMUData& imu1, const IMUData& imu2) {
+void EverestTask::IMU_Update(const IMUData_Everest& imu1,
+                             const IMUData_Everest& imu2) {
   int numberOfSamples = 2;
   // Update IMU1
   this->internalIMU_1.time = imu1.time;
@@ -398,7 +400,8 @@ void EverestTask::IMU_Update(const IMUData& imu1, const IMUData& imu2) {
   this->internalIMU_2.magY = imu2.magY;
   this->internalIMU_2.magZ = imu2.magZ;
 
-  if (isinf(internalIMU_1.accelX)) {
+  if (isinf(internalIMU_1.accelX) && isinf(internalIMU_1.accelY) &&
+      isinf(internalIMU_1.accelZ)) {
     numberOfSamples -= 1;
     this->internalIMU_1.gyroX = 0;
     this->internalIMU_1.gyroY = 0;
@@ -415,27 +418,13 @@ void EverestTask::IMU_Update(const IMUData& imu1, const IMUData& imu2) {
     // Apply calibration
 
     if (debug == Calibration || debug == ALL) {
-      printf("uncalibrated: %f, %f, %f ", this->internalIMU_1.accelX,
-             this->internalIMU_1.accelY, this->internalIMU_1.accelZ);
-    }
-
-    this->internalIMU_1.accelX =
-        this->internalIMU_1.accelX - this->zeroOffsetAccel[0];
-    this->internalIMU_1.accelY =
-        this->internalIMU_1.accelY - this->zeroOffsetAccel[1];
-    this->internalIMU_1.accelZ =
-        this->internalIMU_1.accelZ - this->zeroOffsetAccel[2];
-
-    if (debug == Calibration || debug == ALL) {
-      printf("-> offset (%f, %f, %f) = calibrated accel (%f, %f, %f)\n",
-             this->zeroOffsetAccel[0], this->zeroOffsetAccel[1],
-             this->zeroOffsetAccel[2], this->internalIMU_1.accelX,
-             this->internalIMU_1.accelY, this->internalIMU_1.accelZ);
+      SOAR_PRINT("uncalibrated: %f, %f, %f ", this->internalIMU_1.accelX,
+                 this->internalIMU_1.accelY, this->internalIMU_1.accelZ);
     }
 
     if (debug == Calibration || debug == ALL) {
-      printf("uncalibrated: %f, %f, %f ", this->internalIMU_1.gyroX,
-             this->internalIMU_1.gyroY, this->internalIMU_1.gyroZ);
+      SOAR_PRINT("uncalibrated: %f, %f, %f ", this->internalIMU_1.gyroX,
+                 this->internalIMU_1.gyroY, this->internalIMU_1.gyroZ);
     }
 
     this->internalIMU_1.gyroX =
@@ -446,14 +435,15 @@ void EverestTask::IMU_Update(const IMUData& imu1, const IMUData& imu2) {
         this->internalIMU_1.gyroZ - this->zeroOffsetGyro[2];
 
     if (debug == Calibration || debug == ALL) {
-      printf("-> offset (%f, %f, %f) = calibrated gyro (%f, %f, %f)\n",
-             this->zeroOffsetGyro[0], this->zeroOffsetGyro[1],
-             this->zeroOffsetGyro[2], this->internalIMU_1.gyroX,
-             this->internalIMU_1.gyroY, this->internalIMU_1.gyroZ);
+      SOAR_PRINT("-> offset (%f, %f, %f) = calibrated gyro (%f, %f, %f)\n",
+                 this->zeroOffsetGyro[0], this->zeroOffsetGyro[1],
+                 this->zeroOffsetGyro[2], this->internalIMU_1.gyroX,
+                 this->internalIMU_1.gyroY, this->internalIMU_1.gyroZ);
     }
   }
 
-  if (isinf(internalIMU_2.accelX)) {
+  if (isinf(internalIMU_2.accelX) && isinf(internalIMU_2.accelY) &&
+      isinf(internalIMU_2.accelZ)) {
     numberOfSamples -= 1;
     this->internalIMU_2.gyroX = 0;
     this->internalIMU_2.gyroY = 0;
@@ -470,27 +460,13 @@ void EverestTask::IMU_Update(const IMUData& imu1, const IMUData& imu2) {
     // Apply calibration
 
     if (debug == Calibration || debug == ALL) {
-      printf("uncalibrated: %f, %f, %f ", this->internalIMU_2.accelX,
-             this->internalIMU_2.accelY, this->internalIMU_2.accelZ);
-    }
-
-    this->internalIMU_2.accelX =
-        this->internalIMU_2.accelX - this->zeroOffsetAccel2[0];
-    this->internalIMU_2.accelY =
-        this->internalIMU_2.accelY - this->zeroOffsetAccel2[1];
-    this->internalIMU_2.accelZ =
-        this->internalIMU_2.accelZ - this->zeroOffsetAccel2[2];
-
-    if (debug == Calibration || debug == ALL) {
-      printf("-> offset (%f, %f, %f) = calibrated accel2 (%f, %f, %f)\n",
-             this->zeroOffsetAccel2[0], this->zeroOffsetAccel2[1],
-             this->zeroOffsetAccel2[2], this->internalIMU_2.accelX,
-             this->internalIMU_2.accelY, this->internalIMU_2.accelZ);
+      SOAR_PRINT("uncalibrated: %f, %f, %f ", this->internalIMU_2.accelX,
+                 this->internalIMU_2.accelY, this->internalIMU_2.accelZ);
     }
 
     if (debug == Calibration || debug == ALL) {
-      printf("uncalibrated: %f, %f, %f ", this->internalIMU_2.gyroX,
-             this->internalIMU_2.gyroY, this->internalIMU_2.gyroZ);
+      SOAR_PRINT("uncalibrated: %f, %f, %f ", this->internalIMU_2.gyroX,
+                 this->internalIMU_2.gyroY, this->internalIMU_2.gyroZ);
     }
 
     this->internalIMU_2.gyroX =
@@ -501,11 +477,16 @@ void EverestTask::IMU_Update(const IMUData& imu1, const IMUData& imu2) {
         this->internalIMU_2.gyroZ - this->zeroOffsetGyro2[2];
 
     if (debug == Calibration || debug == ALL) {
-      printf("-> offset (%f, %f, %f) = calibrated gyro2 (%f, %f, %f)\n",
-             this->zeroOffsetGyro2[0], this->zeroOffsetGyro2[1],
-             this->zeroOffsetGyro2[2], this->internalIMU_2.gyroX,
-             this->internalIMU_2.gyroY, this->internalIMU_2.gyroZ);
+      SOAR_PRINT("-> offset (%f, %f, %f) = calibrated gyro2 (%f, %f, %f)\n",
+                 this->zeroOffsetGyro2[0], this->zeroOffsetGyro2[1],
+                 this->zeroOffsetGyro2[2], this->internalIMU_2.gyroX,
+                 this->internalIMU_2.gyroY, this->internalIMU_2.gyroZ);
     }
+  }
+
+  if (numberOfSamples == 0) {
+    this->state.avgIMU = {imu1.time, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    return;
   }
 
 // Calculate average of IMU parameters
@@ -533,16 +514,12 @@ void EverestTask::IMU_Update(const IMUData& imu1, const IMUData& imu2) {
   averageIMU.magY =
       (this->internalIMU_1.magY + this->internalIMU_2.magY) / numberOfSamples;
   averageIMU.magZ =
-      (this->internalIMU_1.magX + this->internalIMU_2.magZ) / numberOfSamples;
+      (this->internalIMU_1.magZ + this->internalIMU_2.magZ) / numberOfSamples;
 
   averageIMU.time =
       (this->internalIMU_1.time + this->internalIMU_2.time) / numberOfSamples;
 
 #undef averageIMU
-
-  if (numberOfSamples == 0) {
-    this->state.avgIMU = {imu1.time, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-  }
 
   // feed to Madgwick
   this->MadgwickWrapper(state.avgIMU);
@@ -566,7 +543,7 @@ void EverestTask::Baro_Update(const BarosData& Baro1, const BarosData& Baro2) {
   this->baro2.previousTime = Baro2.time;
 
   if (debug == RAW || debug == ALL) {
-    printf("Baro1: %f Pa, Baro2: %f Pa\n", baro1.pressure, baro2.pressure);
+    SOAR_PRINT("Baro1: %f Pa, Baro2: %f Pa\n", baro1.pressure, baro2.pressure);
   }
 }
 
@@ -579,26 +556,21 @@ void EverestTask::Baro_Update(const BarosData& Baro1, const BarosData& Baro2) {
  *    External (only function that should be called after instantiation of
  * Everest to pass sensor data to Everest for altitude calculation)
  */
-float EverestTask::ExternalUpdate(IMUData imu1, IMUData imu2, BarosData baro1,
-                                  BarosData baro2) {
-  if (!isTared) {
-    everest.tare(imu1, imu2, baro1, baro2);
-    return 0;
-  }
-
-  everest.IMU_Update(imu1, imu2);
+float EverestTask::ExternalUpdate(IMUData_Everest imu1, IMUData_Everest imu2,
+                                  BarosData baro1, BarosData baro2) {
+  this->IMU_Update(imu1, imu2);
 
   if (debug == Third || debug == ALL) {
-    printf("After IMU Update IMU Altitude: %f\n",
-           everest.state.avgIMU.altitude);
+    SOAR_PRINT("After IMU Update IMU Altitude: %f\n",
+               this->state.avgIMU.altitude);
   }
 
-  everest.Baro_Update(baro1, baro2);
+  this->Baro_Update(baro1, baro2);
 
-  float finalAlt = everest.dynamite();
+  float finalAlt = this->dynamite();
 
   if (debug == Dynamite || debug == ALL) {
-    printf("After Dynamite: %f\n", finalAlt);
+    SOAR_PRINT("After Dynamite: %f\n", finalAlt);
   }
 
   // Update altitude list
@@ -612,8 +584,9 @@ float EverestTask::ExternalUpdate(IMUData imu1, IMUData imu2, BarosData baro1,
  * @brief (Currently does not work, use final wrapper) Wraps External Update
  * with alignment, returns External Update with aligned data
  */
-float EverestTask::AlignedExternalUpdate(IMUData imu1, IMUData imu2,
-                                         BarosData baro1, BarosData baro2,
+float EverestTask::AlignedExternalUpdate(IMUData_Everest imu1,
+                                         IMUData_Everest imu2, BarosData baro1,
+                                         BarosData baro2,
                                          MadAxesAlignment alignment) {
   // align
   madVector alignedIMU1 =
@@ -627,18 +600,18 @@ float EverestTask::AlignedExternalUpdate(IMUData imu1, IMUData imu2,
       infusion->AxesSwitch({imu2.gyroX, imu2.gyroY, imu2.gyroZ}, alignment);
 
   if (debug == Secondary || debug == ALL) {
-    printf("Unaligned IMU1:(%.6f, %.6f, %.6f)g,(%.6f, %.6f, %.6f)deg/s\n",
-           imu1.accelX, imu1.accelY, imu1.accelZ, imu1.gyroX, imu1.gyroY,
-           imu1.gyroZ);
+    SOAR_PRINT("Unaligned IMU1:(%.6f, %.6f, %.6f)g,(%.6f, %.6f, %.6f)deg/s\n",
+               imu1.accelX, imu1.accelY, imu1.accelZ, imu1.gyroX, imu1.gyroY,
+               imu1.gyroZ);
 
-    printf("Unaligned IMU2:(%.6f, %.6f, %.6f)g,(%.6f, %.6f, %.6f)deg/s\n",
-           imu2.accelX, imu2.accelY, imu2.accelZ, imu2.gyroX, imu2.gyroY,
-           imu2.gyroZ);
+    SOAR_PRINT("Unaligned IMU2:(%.6f, %.6f, %.6f)g,(%.6f, %.6f, %.6f)deg/s\n",
+               imu2.accelX, imu2.accelY, imu2.accelZ, imu2.gyroX, imu2.gyroY,
+               imu2.gyroZ);
 
-    printf("Alignment: %d\n", alignment);
+    SOAR_PRINT("Alignment: %d\n", alignment);
   }
 
-  // put aligned data into IMUData struct
+  // put aligned data into IMUData_Everest struct
   imu1.accelX = alignedIMU1.axis.x;
   imu1.accelY = alignedIMU1.axis.y;
   imu1.accelZ = alignedIMU1.axis.z;
@@ -657,13 +630,13 @@ float EverestTask::AlignedExternalUpdate(IMUData imu1, IMUData imu2,
   imu2.gyroZ = alignedIMUGyro2.axis.z;
 
   if (debug == Secondary || debug == ALL) {
-    printf("Aligned IMU1:(%.6f, %.6f, %.6f)g,(%.6f, %.6f, %.6f)deg/s\n",
-           imu1.accelX, imu1.accelY, imu1.accelZ, imu1.gyroX, imu1.gyroY,
-           imu1.gyroZ);
+    SOAR_PRINT("Aligned IMU1:(%.6f, %.6f, %.6f)g,(%.6f, %.6f, %.6f)deg/s\n",
+               imu1.accelX, imu1.accelY, imu1.accelZ, imu1.gyroX, imu1.gyroY,
+               imu1.gyroZ);
 
-    printf("Aligned IMU2:(%.6f, %.6f, %.6f)g,(%.6f, %.6f, %.6f)deg/s\n",
-           imu2.accelX, imu2.accelY, imu2.accelZ, imu2.gyroX, imu2.gyroY,
-           imu2.gyroZ);
+    SOAR_PRINT("Aligned IMU2:(%.6f, %.6f, %.6f)g,(%.6f, %.6f, %.6f)deg/s\n",
+               imu2.accelX, imu2.accelY, imu2.accelZ, imu2.gyroX, imu2.gyroY,
+               imu2.gyroZ);
   }
 
   return ExternalUpdate(imu1, imu2, baro1, baro2);
@@ -678,9 +651,9 @@ float EverestTask::AlignedExternalUpdate(IMUData imu1, IMUData imu2,
  *
  * @return calculated altitude
  */
-float EverestTask::deriveForAltitudeIMU(IMUData avgIMU) {
-  float accelerationZ = everest.state.earthAcceleration * -9.81;
-  float initialVelocity = this->getKinematics()->initialVelo;
+float EverestTask::deriveForAltitudeIMU(IMUData_Everest avgIMU) {
+  float accelerationZ = this->state.earthAcceleration * -9.81;
+  float initialVelocity = this->Kinematics.initialVelo;
   float initialAltitude = this->Kinematics.initialAlt;
   double deltaTime = this->state.deltaTimeIMU;
 
@@ -691,12 +664,12 @@ float EverestTask::deriveForAltitudeIMU(IMUData avgIMU) {
       initialAltitude + (initialVelocity + finalVelocity) * deltaTime / 2.0;
 
   if (debug == Secondary || debug == ALL) {
-    printf("\nKinematics\n");
-    printf("IMU Initial Altitude: %f\n", initialAltitude);
-    printf("IMU Velocity: %f\n", initialVelocity);
-    printf("IMU Acceleration: %f\n", accelerationZ);
-    printf("IMU Delta Time: %f\n", deltaTime);
-    printf("Derived Altitude: %f\n", altitude);
+    SOAR_PRINT("\nKinematics\n");
+    SOAR_PRINT("IMU Initial Altitude: %f\n", initialAltitude);
+    SOAR_PRINT("IMU Velocity: %f\n", initialVelocity);
+    SOAR_PRINT("IMU Acceleration: %fm/s^2\n", accelerationZ);
+    SOAR_PRINT("IMU Delta Time: %f\n", deltaTime);
+    SOAR_PRINT("Derived Altitude: %f\n", altitude);
   }
 
   return altitude;
@@ -724,8 +697,8 @@ float convertToAltitude(float pressure) {
   }
 
   if (debug == Dynamite || debug == ALL) {
-    printf("\nConversion \n");
-    printf("Pressure: %.f hPa, Altitude: %.f m\n", pressure, altitude);
+    SOAR_PRINT("\nConversion \n");
+    SOAR_PRINT("Pressure: %.f hPa, Altitude: %.f m\n", pressure, altitude);
   }
 
   return altitude;
@@ -738,47 +711,55 @@ float convertToAltitude(float pressure) {
  * @category Internal | Asynchronous
  */
 float EverestTask::dynamite() {
-  float IMUAltitude = deriveForAltitudeIMU(everest.state.avgIMU);
+  float IMUAltitude = deriveForAltitudeIMU(this->state.avgIMU);
   this->state.avgIMU.altitude = IMUAltitude;
+
+  if (std::isnan(IMUAltitude) || std::isinf(IMUAltitude)) {
+    if (debug == Dynamite || debug == ALL) {
+      SOAR_PRINT("WARNING: IMU Altitude is NaN/Inf! Dropping IMU weight.\n");
+    }
+    this->state.gain_IMU = 0;
+    IMUAltitude = 0;
+  }
 
   float BaroAltitude1 = convertToAltitude(this->baro1.pressure);
   this->baro1.altitude = BaroAltitude1;
 
-  float BaroAltitude2 = convertToAltitude(everest.baro2.pressure);
+  float BaroAltitude2 = convertToAltitude(this->baro2.pressure);
   this->baro2.altitude = BaroAltitude2;
 
-  float GPSAltitude = everest.everestData.altitudeGPS;
+  float GPSAltitude = this->everestData.altitudeGPS;
 
   if (debug == Dynamite || debug == ALL) {
-    printf("\nDynamite\n");
-    printf("Baro1 Altitude: %f\n", BaroAltitude1);
-    printf("Baro2 Altitude: %f\n", BaroAltitude2);
-    // printf("Baro3 Altitude: %f\n", BaroAltitude3);
-    // printf("Real Baro Altitude: %f\n", RealBaroAltitude);
-    printf("IMU Altitude: %f\n", IMUAltitude);
-    printf("GPSAltitude: %f\n", GPSAltitude);
+    SOAR_PRINT("\nDynamite\n");
+    SOAR_PRINT("Baro1 Altitude: %f\n", BaroAltitude1);
+    SOAR_PRINT("Baro2 Altitude: %f\n", BaroAltitude2);
+    // SOAR_PRINT("Baro3 Altitude: %f\n", BaroAltitude3);
+    // SOAR_PRINT("Real Baro Altitude: %f\n", RealBaroAltitude);
+    SOAR_PRINT("IMU Altitude: %f\n", IMUAltitude);
+    SOAR_PRINT("GPSAltitude: %f\n", GPSAltitude);
   }
 
   // if pressure is zero, set gain to zero
-  if (everest.baro1.pressure == 0) {
-    everest.state.gain_Baro1 = 0;
-  } else if (everest.state.gain_Baro1 == 0) {
+  if (this->baro1.pressure == 0) {
+    this->state.gain_Baro1 = 0;
+  } else if (this->state.gain_Baro1 == 0) {
     // if not zero, set gain to previous gain
-    everest.state.gain_Baro1 = everest.state.prev_gain_Baro1;
+    this->state.gain_Baro1 = this->state.prev_gain_Baro1;
   }
 
   // if not zero, set gain to zero
-  if (everest.baro2.pressure == 0) {
-    everest.state.gain_Baro2 = 0;
-  } else if (everest.state.gain_Baro2 == 0) {
+  if (this->baro2.pressure == 0) {
+    this->state.gain_Baro2 = 0;
+  } else if (this->state.gain_Baro2 == 0) {
     // if not zero, set gain to previous gain
-    everest.state.gain_Baro2 = everest.state.prev_gain_Baro2;
+    this->state.gain_Baro2 = this->state.prev_gain_Baro2;
   }
 
   // distribute measurements based on gain
-  float distributed_IMU_Altitude = IMUAltitude * everest.state.gain_IMU;
-  float distributed_Baro_Altitude1 = (BaroAltitude1 * everest.state.gain_Baro1);
-  float distributed_Baro_Altitude2 = (BaroAltitude2 * everest.state.gain_Baro2);
+  float distributed_IMU_Altitude = IMUAltitude * this->state.gain_IMU;
+  float distributed_Baro_Altitude1 = (BaroAltitude1 * this->state.gain_Baro1);
+  float distributed_Baro_Altitude2 = (BaroAltitude2 * this->state.gain_Baro2);
 
   // summation of distributed measurements
   float distributed_Sum = distributed_IMU_Altitude +
@@ -786,31 +767,31 @@ float EverestTask::dynamite() {
                           distributed_Baro_Altitude2;
 
   if (debug == Dynamite || debug == ALL) {
-    printf("Distributed Sum: %f\n\n", distributed_Sum);
+    SOAR_PRINT("Distributed Sum: %f\n\n", distributed_Sum);
   }
 
   // summation of gains
-  float sumGain = everest.state.gain_IMU + everest.state.gain_Baro1 +
-                  everest.state.gain_Baro2;
+  float sumGain =
+      this->state.gain_IMU + this->state.gain_Baro1 + this->state.gain_Baro2;
 
   if (debug == Dynamite || debug == ALL) {
-    printf("Sum Gain: %f\n\n", sumGain);
+    SOAR_PRINT("Sum Gain: %f\n\n", sumGain);
   }
 
   // normalised altitude
-  float normalised_Altitude = (distributed_Sum) / sumGain;
+  float normalised_Altitude = (distributed_Sum) / sumGain + 0.0001;
 
   if (debug == Dynamite || debug == ALL) {
-    printf("Normalised Altitude: %f\n\n", normalised_Altitude);
+    SOAR_PRINT("Normalised Altitude: %f\n\n", normalised_Altitude);
   }
 
   // overrides normalised altitude with GPS altitude if available, Don't!!
-  /*if (everest.availableMeasurements[4] == 1) {
-    std::cout << "GPS Altitude: " << everest.everestData.altitudeGPS
+  /*if (this->availableMeasurements[4] == 1) {
+    std::cout << "GPS Altitude: " << this->everestData.altitudeGPS
               << std::endl;
     std::cout << "Normalised Altitude before: " << normalised_Altitude
               << std::endl;
-    normalised_Altitude = everest.everestData.altitudeGPS;
+    normalised_Altitude = this->everestData.altitudeGPS;
     std::cout << "Normalised Altitude after: " << normalised_Altitude
               << std::endl;
   }*/
@@ -819,15 +800,16 @@ float EverestTask::dynamite() {
   Kinematics.finalAltitude = normalised_Altitude;
 
   if (debug == Dynamite || debug == ALL) {
-    printf("Final Altitude: %f\n\n", Kinematics.finalAltitude);
+    SOAR_PRINT("Final Altitude: %f\n\n", Kinematics.finalAltitude);
   }
 
   // update velocity
   Kinematics.initialVelo = (Kinematics.finalAltitude - Kinematics.initialAlt) /
-                           (this->state.deltaTimeIMU);
+                               (this->state.deltaTimeIMU) +
+                           0.0001;
 
   if (debug == Dynamite || debug == ALL) {
-    printf("Initial Velocity: %f\n", Kinematics.initialVelo);
+    SOAR_PRINT("Initial Velocity: %f\n", Kinematics.initialVelo);
   }
 
   // update altitude
@@ -836,28 +818,29 @@ float EverestTask::dynamite() {
   recalculateGain(normalised_Altitude);
 
   /*
-  if (everest.availableMeasurements[4] == 1) {
+  if (this->availableMeasurements[4] == 1) {
     updateGainsWithGPS();
   }*/
 
   // Save the gains that are not zero as previous gains
   // so once we have recovery phase these old gains are used
-  if (everest.state.gain_IMU != 0) {
-    everest.state.prev_gain_IMU = everest.state.gain_IMU;
+  if (this->state.gain_IMU != 0) {
+    this->state.prev_gain_IMU = this->state.gain_IMU;
   }
-  if (everest.state.gain_Baro1 != 0) {
-    everest.state.prev_gain_Baro1 = everest.state.gain_Baro1;
+  if (this->state.gain_Baro1 != 0) {
+    this->state.prev_gain_Baro1 = this->state.gain_Baro1;
   }
-  if (everest.state.gain_Baro2 != 0) {
-    everest.state.prev_gain_Baro2 = everest.state.gain_Baro2;
+  if (this->state.gain_Baro2 != 0) {
+    this->state.prev_gain_Baro2 = this->state.gain_Baro2;
   }
   if (debug == Dynamite || debug == ALL) {
-    printf("Previous Gains\n");
-    printf("Prev Gain IMU: %f\n", everest.state.prev_gain_IMU);
-    printf("Prev Gain Baro1: %f\n", everest.state.prev_gain_Baro1);
-    printf("Prev Gain Baro2: %f\n", everest.state.prev_gain_Baro2);
-    // printf("Prev Gain Baro3: %f\n", everest.state.prev_gain_Baro3);
-    // printf("Prev Gain Real Baro: %f\n\n", everest.state.prev_gain_Real_Baro);
+    SOAR_PRINT("Previous Gains\n");
+    SOAR_PRINT("Prev Gain IMU: %f\n", this->state.prev_gain_IMU);
+    SOAR_PRINT("Prev Gain Baro1: %f\n", this->state.prev_gain_Baro1);
+    SOAR_PRINT("Prev Gain Baro2: %f\n", this->state.prev_gain_Baro2);
+    // SOAR_PRINT("Prev Gain Baro3: %f\n", this->state.prev_gain_Baro3);
+    // SOAR_PRINT("Prev Gain Real Baro: %f\n\n",
+    // this->state.prev_gain_Real_Baro);
   }
 
   return normalised_Altitude;
@@ -868,31 +851,31 @@ float EverestTask::dynamite() {
  *
  */
 void EverestTask::updateGainsWithGPS() {
-  float gpsAltitude = everest.everestData.altitudeGPS;
-  float imuGPSDiff = fabsf(everest.state.avgIMU.altitude - gpsAltitude);
-  float baro1GPSDiff = fabsf(everest.baro1.altitude - gpsAltitude);
-  float baro2GPSDiff = fabsf(everest.baro2.altitude - gpsAltitude);
+  float gpsAltitude = this->everestData.altitudeGPS;
+  float imuGPSDiff = fabsf(this->state.avgIMU.altitude - gpsAltitude);
+  float baro1GPSDiff = fabsf(this->baro1.altitude - gpsAltitude);
+  float baro2GPSDiff = fabsf(this->baro2.altitude - gpsAltitude);
 
   float totalDiff = imuGPSDiff + baro1GPSDiff + baro2GPSDiff;
 
-  float gain_IMU = everest.state.gain_IMU * (1 - imuGPSDiff / totalDiff);
-  float gain_Baro1 = everest.state.gain_Baro1 * (1 - baro1GPSDiff / totalDiff);
-  float gain_Baro2 = everest.state.gain_Baro2 * (1 - baro2GPSDiff / totalDiff);
+  float gain_IMU = this->state.gain_IMU * (1 - imuGPSDiff / totalDiff);
+  float gain_Baro1 = this->state.gain_Baro1 * (1 - baro1GPSDiff / totalDiff);
+  float gain_Baro2 = this->state.gain_Baro2 * (1 - baro2GPSDiff / totalDiff);
 
   if (debug == Dynamite || debug == ALL) {
-    printf("\nUpdate Gains with GPS\n");
-    printf("IMU GPS Diff: %f\n", imuGPSDiff);
-    printf("Baro1 GPS Diff: %f\n", baro1GPSDiff);
-    printf("Baro2 GPS Diff: %f\n", baro2GPSDiff);
-    printf("Total Diff: %f\n", totalDiff);
-    printf("New Gain IMU: %f\n", gain_IMU);
-    printf("New Gain Baro1: %f\n", gain_Baro1);
-    printf("New Gain Baro2: %f\n", gain_Baro2);
+    SOAR_PRINT("\nUpdate Gains with GPS\n");
+    SOAR_PRINT("IMU GPS Diff: %f\n", imuGPSDiff);
+    SOAR_PRINT("Baro1 GPS Diff: %f\n", baro1GPSDiff);
+    SOAR_PRINT("Baro2 GPS Diff: %f\n", baro2GPSDiff);
+    SOAR_PRINT("Total Diff: %f\n", totalDiff);
+    SOAR_PRINT("New Gain IMU: %f\n", gain_IMU);
+    SOAR_PRINT("New Gain Baro1: %f\n", gain_Baro1);
+    SOAR_PRINT("New Gain Baro2: %f\n", gain_Baro2);
   }
 
-  everest.state.gain_IMU = gain_IMU;
-  everest.state.gain_Baro1 = gain_Baro1;
-  everest.state.gain_Baro2 = gain_Baro2;
+  this->state.gain_IMU = gain_IMU;
+  this->state.gain_Baro1 = gain_Baro1;
+  this->state.gain_Baro2 = gain_Baro2;
 }
 
 /**
@@ -914,16 +897,16 @@ void EverestTask::recalculateGain(float estimate) {
       1 / (fabsf(gainedEstimate - this->baro2.altitude) + epsilon);
 
   if (debug == Third || debug == ALL) {
-    printf("\nRecalculate Gain - Before normalization\n");
-    printf("Gain IMU: %f\n", gain_IMU);
-    printf("Gain Baro1: %f\n", gain_Baro1);
-    printf("Gain Baro2: %f\n", gain_Baro2);
-    printf("Gained Estimate: %f\n", gainedEstimate);
+    SOAR_PRINT("\nRecalculate Gain - Before normalization\n");
+    SOAR_PRINT("Gain IMU: %f\n", gain_IMU);
+    SOAR_PRINT("Gain Baro1: %f\n", gain_Baro1);
+    SOAR_PRINT("Gain Baro2: %f\n", gain_Baro2);
+    SOAR_PRINT("Gained Estimate: %f\n", gainedEstimate);
 
-    printf("Altitude: %f\n", estimate);
-    printf("Baro1: %f\n", this->baro1.altitude);
-    printf("Baro2: %f\n", this->baro2.altitude);
-    printf("GPS Altitude: %f\n", this->everestData.altitudeGPS);
+    SOAR_PRINT("Altitude: %f\n", estimate);
+    SOAR_PRINT("Baro1: %f\n", this->baro1.altitude);
+    SOAR_PRINT("Baro2: %f\n", this->baro2.altitude);
+    SOAR_PRINT("GPS Altitude: %f\n", this->everestData.altitudeGPS);
   }
 
   // normalise
@@ -932,12 +915,12 @@ void EverestTask::recalculateGain(float estimate) {
   this->state.gain_Baro2 = gain_Baro2 / (gain_IMU + gain_Baro1 + gain_Baro2);
 
   if (debug == Dynamite || debug == ALL) {
-    printf("\nRecalculate Gain\n");
-    printf("New Gain IMU: %f\n", this->state.gain_IMU);
-    printf("New Gain Baro1: %f\n", this->state.gain_Baro1);
-    printf("New Gain Baro2: %f\n", this->state.gain_Baro2);
-    // printf("New Gain Baro3: %f\n", this->state.gain_Baro3);
-    // printf("New Gain Real Baro: %f\n\n", this->state.gain_Real_Baro);
+    SOAR_PRINT("\nRecalculate Gain\n");
+    SOAR_PRINT("New Gain IMU: %f\n", this->state.gain_IMU);
+    SOAR_PRINT("New Gain Baro1: %f\n", this->state.gain_Baro1);
+    SOAR_PRINT("New Gain Baro2: %f\n", this->state.gain_Baro2);
+    // SOAR_PRINT("New Gain Baro3: %f\n", this->state.gain_Baro3);
+    // SOAR_PRINT("New Gain Real Baro: %f\n\n", this->state.gain_Real_Baro);
   }
 
 #ifdef LOGMETRICS
@@ -959,9 +942,9 @@ void EverestTask::calculateSTDCoefficients() {
   float std_Baro1 = this->state.gain_Baro1;
   float std_Baro2 = this->state.gain_Baro2;
 
-  float sumSTD1 = pow(everest.state.gain_IMU, 2) +
-                  pow(everest.state.gain_Baro1, 2) +
-                  pow(everest.state.gain_Baro2, 2);
+  float sumSTD1 = pow(this->state.gain_IMU, 2) +
+                  pow(this->state.gain_Baro1, 2) +
+                  pow(this->state.gain_Baro2, 2);
 
   // normalise
   this->state.std_IMU = pow(std_IMU, 2) / sumSTD1;
@@ -969,10 +952,10 @@ void EverestTask::calculateSTDCoefficients() {
   this->state.std_Baro2 = pow(std_Baro2, 2) / sumSTD1;
 
   if (debug == Dynamite || debug == ALL) {
-    printf("\nStandard Deviation Coefficients\n");
-    printf("STD IMU: %f\n", this->state.std_IMU);
-    printf("STD Baro1: %f\n", this->state.std_Baro1);
-    printf("STD Baro2: %f\n", this->state.std_Baro2);
+    SOAR_PRINT("\nStandard Deviation Coefficients\n");
+    SOAR_PRINT("STD IMU: %f\n", this->state.std_IMU);
+    SOAR_PRINT("STD Baro1: %f\n", this->state.std_Baro1);
+    SOAR_PRINT("STD Baro2: %f\n", this->state.std_Baro2);
   }
 }
 
@@ -998,10 +981,10 @@ float EverestTask::deriveChangeInVelocityToGetAltitude(float estimate) {
       this->AltitudeList.lastAltitude + velocityZ * deltaTimeAverage;
 
   if (debug == Dynamite || debug == ALL) {
-    printf("\nDerivative for new gain\n");
-    printf("Velocity: %f\n", velocityZ);
-    printf("New Altitude: %f\n", newAltitude);
-    printf("Delta Time Average: %f\n\n", deltaTimeAverage);
+    SOAR_PRINT("\nDerivative for new gain\n");
+    SOAR_PRINT("Velocity: %f\n", velocityZ);
+    SOAR_PRINT("New Altitude: %f\n", newAltitude);
+    SOAR_PRINT("Delta Time Average: %f\n\n", deltaTimeAverage);
   }
 
   return newAltitude;
@@ -1013,14 +996,14 @@ float EverestTask::deriveChangeInVelocityToGetAltitude(float estimate) {
  * @return kinematics struct
  *
  */
-float getFinalAltitude() { return Kinematics->finalAltitude; }
+float EverestTask::getFinalAltitude() { return Kinematics.finalAltitude; }
 
 /**
  * @brief Average IMUs to feed into alignment function
  */
-int averageIMU(IMUData& imu1, IMUData& imu2) {
+int EverestTask::averageIMU(IMUData_Everest& imu1, IMUData_Everest& imu2) {
   // average IMU data
-  counterEverest += 1;
+  this->counterEverest += 1;
 
   // average IMU1
   if (counterEverest == 7) {
@@ -1081,7 +1064,7 @@ int averageIMU(IMUData& imu1, IMUData& imu2) {
   return 0;
 }
 
-int EverestTask::findAlignment(IMUData& imu1, IMUData& imu2) {
+int EverestTask::findAlignment(IMUData_Everest& imu1, IMUData_Everest& imu2) {
   // check if averageIMU is ready
   if (averageIMU(imu1, imu2) == 0) {
     return 0;
@@ -1136,132 +1119,91 @@ int EverestTask::findAlignment(IMUData& imu1, IMUData& imu2) {
  * altitude
  *
  */
-void EverestTask::tare(IMUData& imu1, IMUData& imu2, BarosData baro1,
-                       BarosData baro2) {
+void EverestTask::tare(const IMUData_Everest& imu1, const IMUData_Everest& imu2,
+                       const BarosData& baro1, const BarosData& baro2) {
   // average pressures
-  float average = 0;  // have to do since function is weird
-  int numberOfSamples = 0;
 
   if (baro1.pressure != 0) {
-    average = average + convertToAltitude(baro1.pressure);
+    sum += convertToAltitude(baro1.pressure);
     numberOfSamples++;
 
     if (debug == Secondary || debug == ALL) {
-      printf("average: %f number: %d \n", average, numberOfSamples);
+      SOAR_PRINT("sum: %f number: %d \n", sum, numberOfSamples);
     }
   }
 
   if (baro2.pressure != 0) {
-    average = average + convertToAltitude(baro2.pressure);
+    sum += convertToAltitude(baro2.pressure);
     numberOfSamples++;
 
     if (debug == Secondary || debug == ALL) {
-      printf("average: %f number: %d \n", average, numberOfSamples);
+      SOAR_PRINT("sum: %f number: %d \n", sum, numberOfSamples);
     }
   }
 
-  if (numberOfSamples != 0) {
-    sum += average / numberOfSamples;
+  if (!isinf(imu1.accelX) || !isinf(imu1.accelY) || !isinf(imu1.accelZ)) {
+    this->zeroOffsetGyro = {this->zeroOffsetGyro[0] + imu1.gyroX,
+                            this->zeroOffsetGyro[1] + imu1.gyroY,
+                            this->zeroOffsetGyro[2] + imu1.gyroZ};
+
+    imu1SampleCount++;
+    if (debug == Calibration || debug == ALL) {
+      SOAR_PRINT(
+          "zeroOffsetGyro[0]:%f,zeroOffsetGyro[1]:%f,zeroOffsetGyro[2]:%f\n",
+          this->zeroOffsetGyro[0], this->zeroOffsetGyro[1],
+          this->zeroOffsetGyro[2]);
+    }
   }
 
-  this->zeroOffsetAccel = {this->zeroOffsetAccel[0] + imu1.accelX,
-                           this->zeroOffsetAccel[1] + imu1.accelY,
-                           this->zeroOffsetAccel[2] + imu1.accelZ};
-  this->zeroOffsetGyro = {this->zeroOffsetGyro[0] + imu1.gyroX,
-                          this->zeroOffsetGyro[1] + imu1.gyroY,
-                          this->zeroOffsetGyro[2] + imu1.gyroZ};
-
-  if (debug == Calibration | debug == ALL) {
-    printf(
-        "zeroOffsetAccel[0]:%f,zeroOffsetAccel[1]:%f,zeroOffsetAccel[2]:%f\n",
-        this->zeroOffsetAccel[0], this->zeroOffsetAccel[1],
-        this->zeroOffsetAccel[2]);
-
-    printf("zeroOffsetGyro[0]:%f,zeroOffsetGyro[1]:%f,zeroOffsetGyro[2]:%f\n",
-           this->zeroOffsetGyro[0], this->zeroOffsetGyro[1],
-           this->zeroOffsetGyro[2]);
-  }
-
-  if (debug == Secondary || debug == ALL) {
-    printf("average: %f number: %d \n", average, numberOfSamples);
-  }
-
-  if (!isinf(imu2.accelX)) {
-    this->zeroOffsetAccel2 = {this->zeroOffsetAccel2[0] + imu2.accelX,
-                              this->zeroOffsetAccel2[1] + imu2.accelY,
-                              this->zeroOffsetAccel2[2] + imu2.accelZ};
+  if (!isinf(imu2.accelX) || !isinf(imu2.accelY) || !isinf(imu2.accelZ)) {
     this->zeroOffsetGyro2 = {this->zeroOffsetGyro2[0] + imu2.gyroX,
                              this->zeroOffsetGyro2[1] + imu2.gyroY,
                              this->zeroOffsetGyro2[2] + imu2.gyroZ};
 
+    imu2SampleCount++;
     if (debug == Calibration || debug == ALL) {
-      printf(
-          "zeroOffsetAccel2[0]:%f,zeroOffsetAccel2[1]:%f,zeroOffsetAccel2[2]:%"
-          "f\n",
-          this->zeroOffsetAccel2[0], this->zeroOffsetAccel2[1],
-          this->zeroOffsetAccel2[2]);
-
-      printf(
+      SOAR_PRINT(
           "zeroOffsetGyro2[0]:%f,zeroOffsetGyro2[1]:%f,zeroOffsetGyro2[2]:%f\n",
           this->zeroOffsetGyro2[0], this->zeroOffsetGyro2[1],
           this->zeroOffsetGyro2[2]);
     }
-
-    if (debug == Calibration || debug == ALL) {
-      printf("average: %f number: %d \n", average, numberOfSamples);
-    }
   }
 
   if (debug == Calibration || debug == ALL) {
-    printf("Tare Sum: %f\n", sum);
-    printf("Number of samples %f\n", numberOfSamples);
+    SOAR_PRINT("Tare Sum: %f\n", sum);
+    SOAR_PRINT("Number of samples %f\n", numberOfSamples);
   }
 
-  if (theTime == 0) {
-    sum = sum / (CALIBRATION_TIME * RATE_BARO);
-    this->Kinematics.initialAlt = sum;
+  if (calibrationTimeRemaining == 0) {
+    this->Kinematics.initialAlt = sum / numberOfSamples;
 
-    this->zeroOffsetAccel = {
-        this->zeroOffsetAccel[0] / (CALIBRATION_TIME * RATE_BARO),
-        this->zeroOffsetAccel[1] / (CALIBRATION_TIME * RATE_BARO),
-        this->zeroOffsetAccel[2] / (CALIBRATION_TIME * RATE_BARO)};
+    this->zeroOffsetGyro = {this->zeroOffsetGyro[0] / imu1SampleCount,
+                            this->zeroOffsetGyro[1] / imu1SampleCount,
+                            this->zeroOffsetGyro[2] / imu1SampleCount};
 
-    this->zeroOffsetGyro = {
-        this->zeroOffsetGyro[0] / (CALIBRATION_TIME * RATE_BARO),
-        this->zeroOffsetGyro[1] / (CALIBRATION_TIME * RATE_BARO),
-        this->zeroOffsetGyro[2] / (CALIBRATION_TIME * RATE_BARO)};
-
-    this->zeroOffsetAccel2 = {
-        this->zeroOffsetAccel2[0] / (CALIBRATION_TIME * RATE_BARO),
-        this->zeroOffsetAccel2[1] / (CALIBRATION_TIME * RATE_BARO),
-        this->zeroOffsetAccel2[2] / (CALIBRATION_TIME * RATE_BARO)};
-
-    this->zeroOffsetGyro2 = {
-        this->zeroOffsetGyro2[0] / (CALIBRATION_TIME * RATE_BARO),
-        this->zeroOffsetGyro2[1] / (CALIBRATION_TIME * RATE_BARO),
-        this->zeroOffsetGyro2[2] / (CALIBRATION_TIME * RATE_BARO)};
+    this->zeroOffsetGyro2 = {this->zeroOffsetGyro2[0] / imu2SampleCount,
+                             this->zeroOffsetGyro2[1] / imu2SampleCount,
+                             this->zeroOffsetGyro2[2] / imu2SampleCount};
 
     isTared = true;
 
     if (debug == Calibration || debug == ALL) {
-      printf("Tare Initial Altitude: %f\n", this->Kinematics.initialAlt);
-      printf(
-          "\nCalibration offsets:\n  accel1(%f,%f,%f),\n accel2(%f,%f,%f),\n"
+      SOAR_PRINT("Tare Initial Altitude: %f\n", this->Kinematics.initialAlt);
+      SOAR_PRINT(
+          "\nCalibration offsets:"
           "gyro(%f,%f,%f),\n  gyro2(%f,%f,%f)\n\n",
-          this->zeroOffsetAccel[0], this->zeroOffsetAccel[1],
-          this->zeroOffsetAccel[2], this->zeroOffsetGyro[0],
-          this->zeroOffsetGyro[1], this->zeroOffsetGyro[2],
-          this->zeroOffsetAccel2[0], this->zeroOffsetAccel2[1],
-          this->zeroOffsetAccel2[2], this->zeroOffsetGyro2[0],
+
+          this->zeroOffsetGyro[0], this->zeroOffsetGyro[1],
+          this->zeroOffsetGyro[2], this->zeroOffsetGyro2[0],
           this->zeroOffsetGyro2[1], this->zeroOffsetGyro2[2]);
     }
   }
 
   // call to update time and offsets for these structs
-  IMU_Update(imu1, imu2);
+  // IMU_Update(imu1, imu2);
 
   // keeps track of remaining time for tare
-  theTime -= 1;
+  calibrationTimeRemaining -= 1;
 }
 
 /**
@@ -1276,31 +1218,29 @@ float EverestTask::finalWrapper(
     float timeIMU1, float timeIMU2, float timeBaro1, float timeBaro2,
     MadAxesAlignment alignment, MadAxesAlignment alignment2) {
   // converts from m/s to gs
-  IMUData sensorData = {
-      timeIMU1,
-      gyroX1,
-      gyroY1,
-      gyroZ1,
-      (float)(accelX1 / 9.81),
-      (float)(accelY1 / 9.81),
-      (float)(accelZ1 / 9.81),
-      magX1,
-      magY1,
-      magZ1,
-  };
+  IMUData_Everest sensorData = {timeIMU1,
+                                gyroX1,
+                                gyroY1,
+                                gyroZ1,
+                                (float)(accelX1),
+                                (float)(accelY1),
+                                (float)(accelZ1),
+                                magX1,
+                                magY1,
+                                magZ1,
+                                0};
 
-  IMUData sensorData2 = {
-      timeIMU2,
-      gyroX2,
-      gyroY2,
-      gyroZ2,
-      (float)(accelX2 / 9.81),
-      (float)(accelY2 / 9.81),
-      (float)(accelZ2 / 9.81),
-      magX2,
-      magY2,
-      magZ2,
-  };
+  IMUData_Everest sensorData2 = {timeIMU2,
+                                 gyroX2,
+                                 gyroY2,
+                                 gyroZ2,
+                                 (float)(accelX2),
+                                 (float)(accelY2),
+                                 (float)(accelZ2),
+                                 magX2,
+                                 magY2,
+                                 magZ2,
+                                 0};
 
   BarosData baro1 = {timeBaro1, pressure1, 0, 0};
   BarosData baro2 = {timeBaro2, pressure2, 0, 0};
@@ -1326,7 +1266,7 @@ float EverestTask::finalWrapper(
   madVector imu2MagAligned = infusion->AxesSwitch(imu2Mag, alignment2);
 
   if (debug == Secondary || debug == ALL) {
-    printf(
+    SOAR_PRINT(
         "Aligned: Gyro: (%.6f, %.6f, %.6f) deg/s, Accel: (%.6f, %.6f,"
         "%.6f) g\n",
         imu1GyroAligned.axis.x, imu1GyroAligned.axis.y, imu1GyroAligned.axis.z,
@@ -1360,8 +1300,7 @@ float EverestTask::finalWrapper(
   sensorData2.magY = imu2MagAligned.axis.y;
   sensorData2.magZ = imu2MagAligned.axis.z;
 
-  float eAltitude =
-      everest.ExternalUpdate(sensorData, sensorData2, baro1, baro2);
+  float eAltitude = this->ExternalUpdate(sensorData, sensorData2, baro1, baro2);
 
   return eAltitude;
 }
@@ -1369,64 +1308,21 @@ float EverestTask::finalWrapper(
 /**
  * @brief Resets isTared flag to re-initialize the tare
  */
-void setIsTare(bool isTare) { isTared = isTare; }
+void EverestTask::setIsTare(bool isTare) { isTared = isTare; }
 
 /**
  * @brief Returns the isTared flag
  */
-bool getIsTared() { return isTared; }
+bool EverestTask::getIsTared() { return isTared; }
 
 /**
  * @brief initialized Halo, and passes Everest filtered values to HALO
  */
-std::vector<float> EverestTask::EverestToHalo(EverestData everestData,
-                                              EverestTask* everest) {
-  if (isAligned == 0) {
-    IMUData imu1 = {everestData.timeIMU1,
-                    everestData.accelX1,
-                    everestData.accelY1,
-                    everestData.accelZ1,
-                    everestData.gyroX1,
-                    everestData.gyroY1,
-                    everestData.gyroZ1,
-                    everestData.magX1,
-                    everestData.magY1,
-                    everestData.magZ1,
-                    0.0f};
-
-    IMUData imu2 = {everestData.timeIMU2,
-                    everestData.accelX2,
-                    everestData.accelY2,
-                    everestData.accelZ2,
-                    everestData.gyroX2,
-                    everestData.gyroY2,
-                    everestData.gyroZ2,
-                    everestData.magX2,
-                    everestData.magY2,
-                    everestData.magZ2,
-                    0.0f};
-
-    isAligned = everest->findAlignment(imu1, imu2);
-  }
-
-  if (haloInitialized == false) {
-    // Done tareing, initialize once
-    if (isTared) {
-      // Initialize HALO
-      halo = HALO();
-      // Set initial altitude to 1000 if it is zero (no baros in tareing)
-      if (everest->Kinematics.initialAlt == 0) {
-        everest->Kinematics.initialAlt = 1000;
-      }
-      halo.initializeHALO(everest->Kinematics.initialAlt, &halo);
-      haloInitialized = true;
-    }
-  }
-
+std::vector<float> EverestTask::EverestToHalo(EverestData everestData) {
   float eAltitude =
-      everest->TaskWrapper(everestData, this->alignment1, this->alignment2);
-  float eVelocity = everest->getKinematics()->initialVelo;
-  float eAccelerationZ = (everest->state.earthAcceleration - 1) * -9.81;
+      this->TaskWrapper(everestData, this->alignment1, this->alignment2);
+  float eVelocity = this->Kinematics.initialVelo;
+  float eAccelerationZ = (this->state.earthAcceleration - 1) * -9.81;
 
   std::vector<float> haloData = {0, 0, 0};
 
@@ -1436,10 +1332,11 @@ std::vector<float> EverestTask::EverestToHalo(EverestData everestData,
             eVelocity, eAccelerationZ);
 #endif
 
-    // Update HALO
+    // TODO: Shouldn't everestTime be the source of truth?  At some point we
+    // should decide. Update HALO
     haloData = halo.Halo_Input(&halo, haloInitialized, eAccelerationZ,
                                eVelocity, eAltitude, everestData.altitudeGPS,
-                               everestData.timeIMU1);
+                               everestData.timeIMU1, deltaTime);
 
 #if defined(LOGON) || defined(LOGMETRICS)
     fprintf(haloFile, "%f,%f,%f\n", haloData[0], haloData[1], haloData[2]);
@@ -1450,54 +1347,56 @@ std::vector<float> EverestTask::EverestToHalo(EverestData everestData,
   return haloData;
 }
 
+// tiny epsilon to prevent NaN.
+
 // update IMU1
-void EverestTask::IMU1_Measurements(IMUData imu1, EverestTask* everest) {
-  everest->everestData.accelX1 = imu1.accelX;
-  everest->everestData.accelY1 = imu1.accelY;
-  everest->everestData.accelZ1 = imu1.accelZ;
-  everest->everestData.gyroX1 = imu1.gyroX;
-  everest->everestData.gyroY1 = imu1.gyroY;
-  everest->everestData.gyroZ1 = imu1.gyroZ;
-  everest->everestData.magX1 = imu1.magX;
-  everest->everestData.magY1 = imu1.magY;
-  everest->everestData.magZ1 = imu1.magZ;
-  everest->everestData.timeIMU1 = imu1.time;
-  everest->availableMeasurements[0] = 1;
+void EverestTask::IMU1_Measurements(IMUData_Everest imu1) {
+  this->everestData.accelX1 = imu1.accelX;
+  this->everestData.accelY1 = imu1.accelY;
+  this->everestData.accelZ1 = imu1.accelZ;
+  this->everestData.gyroX1 = imu1.gyroX;
+  this->everestData.gyroY1 = imu1.gyroY;
+  this->everestData.gyroZ1 = imu1.gyroZ;
+  this->everestData.magX1 = imu1.magX;
+  this->everestData.magY1 = imu1.magY;
+  this->everestData.magZ1 = imu1.magZ;
+  this->everestData.timeIMU1 = imu1.time + 1e-1f;
+  this->availableMeasurements[0] = 1;
 }
 
 // update IMU2
-void EverestTask::IMU2_Measurements(IMUData imu2, EverestTask* everest) {
-  everest->everestData.accelX2 = imu2.accelX;
-  everest->everestData.accelY2 = imu2.accelY;
-  everest->everestData.accelZ2 = imu2.accelZ;
-  everest->everestData.gyroX2 = imu2.gyroX;
-  everest->everestData.gyroY2 = imu2.gyroY;
-  everest->everestData.gyroZ2 = imu2.gyroZ;
-  everest->everestData.magX2 = imu2.magX;
-  everest->everestData.magY2 = imu2.magY;
-  everest->everestData.magZ2 = imu2.magZ;
-  everest->everestData.timeIMU2 = imu2.time;
-  everest->availableMeasurements[1] = 1;
+void EverestTask::IMU2_Measurements(IMUData_Everest imu2) {
+  this->everestData.accelX2 = imu2.accelX;
+  this->everestData.accelY2 = imu2.accelY;
+  this->everestData.accelZ2 = imu2.accelZ;
+  this->everestData.gyroX2 = imu2.gyroX;
+  this->everestData.gyroY2 = imu2.gyroY;
+  this->everestData.gyroZ2 = imu2.gyroZ;
+  this->everestData.magX2 = imu2.magX;
+  this->everestData.magY2 = imu2.magY;
+  this->everestData.magZ2 = imu2.magZ;
+  this->everestData.timeIMU2 = imu2.time + 1e-1f;
+  this->availableMeasurements[1] = 1;
 }
 
 // update Baro1
-void EverestTask::Baro1_Measurements(BarosData baro1, EverestTask* everest) {
-  everest->everestData.pressure1 = baro1.pressure;
-  everest->everestData.timeBaro1 = baro1.time;
-  everest->availableMeasurements[2] = 1;
+void EverestTask::Baro1_Measurements(BarosData baro1) {
+  this->everestData.pressure1 = baro1.pressure;
+  this->everestData.timeBaro1 = baro1.time + 1e-1f;
+  this->availableMeasurements[2] = 1;
 }
 
 // update Baro2
-void EverestTask::Baro2_Measurements(BarosData baro2, EverestTask* everest) {
-  everest->everestData.pressure2 = baro2.pressure;
-  everest->everestData.timeBaro2 = baro2.time;
-  everest->availableMeasurements[3] = 1;
+void EverestTask::Baro2_Measurements(BarosData baro2) {
+  this->everestData.pressure2 = baro2.pressure;
+  this->everestData.timeBaro2 = baro2.time + 1e-1f;
+  this->availableMeasurements[3] = 1;
 }
 
 // update GPS
-void EverestTask::GPS_Measurements(float altitude, EverestTask* everest) {
-  everest->everestData.altitudeGPS = altitude;
-  everest->availableMeasurements[4] = 1;
+void EverestTask::GPS_Measurements(float altitude) {
+  this->everestData.altitudeGPS = altitude;
+  this->availableMeasurements[4] = 1;
 }
 
 // Custom rounding function
@@ -1506,66 +1405,69 @@ float roundToDecimalPlaces(double value, int decimalPlaces) {
   return std::round(value * scale) / scale;
 }
 
-std::vector<float> EverestTask::QueueEverest(EverestTask* everest) {
-  // run timer loop, at constant HALORefreshRate
-  // uncomment for launch (without max time)
-  // while(everest->timeEverest < 180){
-  if (everest->timeEverest == 0) {
-    // Setup Madgwick and attach Madgwick to Everest
-    everest->MadgwickSetup();
+std::vector<float> EverestTask::QueueEverest(float currentTime) {
+  if (everestInitialized == 0) {
+    // size 0 float indicates not ready. I doubt a union return type would be a
+    // good solution here.
+    return std::vector<float>();
   }
 
-  if (roundToDecimalPlaces(everest->timeEverest, 4) >=
-      roundToDecimalPlaces((oldTime + 1.0 / SAMPLE_RATE), 4)) {
-    if (everest->availableMeasurements[0] == 1 &&
-        everest->availableMeasurements[1] == 1 &&
-        everest->availableMeasurements[2] == 1 &&
-        everest->availableMeasurements[3] == 1) {
-      std::vector<float> haloData =
-          everest->EverestToHalo(everest->everestData, everest);
-      // reset available measurements
-      everest->availableMeasurements[0] = 0;
-      everest->availableMeasurements[1] = 0;
-      everest->availableMeasurements[2] = 0;
-      everest->availableMeasurements[3] = 0;
+  updateDeltaTime(currentTime);
+
+  // this code doesn't make sense since deltaTime is defined using timethis->
+  // deltaTime will always be equal.
+  // TODO: 0 here will be a threshold value for updates. If the filter is
+  // updating too fast (doubtful) then we can limit it here.
+
+  if (deltaTime > 0) {
+    if (this->availableMeasurements[0] == 1 &&
+        this->availableMeasurements[1] == 1 &&
+        this->availableMeasurements[2] == 1 &&
+        this->availableMeasurements[3] == 1) {
+      std::vector<float> haloData = this->EverestToHalo(this->everestData);
+      // do not reset measurements, but leave stale data.
+
+      return haloData;
     } else {
       // available[0] = IMU1, available[1] = IMU2, available[2] = Baro1,
       // available[3] = Baro2
-      if (everest->availableMeasurements[0] == 0) {
+      if (this->availableMeasurements[0] == 0) {
         // set to infinity
-        everest->everestData.accelX1 = std::numeric_limits<float>::infinity();
+        this->everestData.accelX1 = std::numeric_limits<float>::infinity();
+        this->everestData.accelY1 = std::numeric_limits<float>::infinity();
+        this->everestData.accelZ1 = std::numeric_limits<float>::infinity();
       }
 
-      if (everest->availableMeasurements[1] == 0) {
+      if (this->availableMeasurements[1] == 0) {
         // set to infinity
-        everest->everestData.accelX2 = std::numeric_limits<float>::infinity();
+        this->everestData.accelX2 = std::numeric_limits<float>::infinity();
+        this->everestData.accelY2 = std::numeric_limits<float>::infinity();
+        this->everestData.accelZ2 = std::numeric_limits<float>::infinity();
       }
 
-      if (everest->availableMeasurements[2] == 0) {
-        everest->everestData.pressure1 = 0;
+      if (this->availableMeasurements[2] == 0) {
+        this->everestData.pressure1 = 0;
       }
 
-      if (everest->availableMeasurements[3] == 0) {
-        everest->everestData.pressure2 = 0;
+      if (this->availableMeasurements[3] == 0) {
+        this->everestData.pressure2 = 0;
       }
 
-      std::vector<float> haloData =
-          everest->EverestToHalo(everest->everestData, everest);
+      halo.gpsAvailable = this->availableMeasurements[4];
 
-      // reset available measurements
-      everest->availableMeasurements[0] = 0;
-      everest->availableMeasurements[1] = 0;
-      everest->availableMeasurements[2] = 0;
-      everest->availableMeasurements[3] = 0;
+      std::vector<float> haloData = this->EverestToHalo(this->everestData);
+
+      // do not reset measurements, but leave stale data.
+
+      return haloData;
     }
   }
-
-  oldTime = everest->timeEverest;
-  everest->timeEverest += 1.0 / SAMPLE_RATE;
-
   // }
 }
 
+void EverestTask::updateDeltaTime(float currentTime) { deltaTime = 0.3; }
+
+#ifdef TEST_BUILD
 float findClosestTime(float time) {
   // cycle through the times until you find one bigger and return one or after
   // before it
@@ -1580,10 +1482,95 @@ float findClosestTime(float time) {
   }
   return altitude;
 }
+#endif
+
+void EverestTask::initEverest() {
+  if (madgwickInitialized == 0) this->MadgwickSetup();
+
+  if (this->isAligned == 0) {
+    IMUData_Everest imu1 = {this->everestData.timeIMU1,
+                            this->everestData.gyroX1,
+                            this->everestData.gyroY1,
+                            this->everestData.gyroZ1,
+                            this->everestData.accelX1,
+                            this->everestData.accelY1,
+                            this->everestData.accelZ1,
+                            this->everestData.magX1,
+                            this->everestData.magY1,
+                            this->everestData.magZ1,
+                            0.0f};
+
+    IMUData_Everest imu2 = {this->everestData.timeIMU2,
+                            this->everestData.gyroX2,
+                            this->everestData.gyroY2,
+                            this->everestData.gyroZ2,
+                            this->everestData.accelX2,
+                            this->everestData.accelY2,
+                            this->everestData.accelZ2,
+                            this->everestData.magX2,
+                            this->everestData.magY2,
+                            this->everestData.magZ2,
+                            0.0f};
+
+    this->isAligned = this->findAlignment(imu1, imu2);
+  }
+
+  if (!isTared) {
+    IMUData_Everest imu1 = {this->everestData.timeIMU1,
+                            this->everestData.gyroX1,
+                            this->everestData.gyroY1,
+                            this->everestData.gyroZ1,
+                            this->everestData.accelX1,
+                            this->everestData.accelY1,
+                            this->everestData.accelZ1,
+                            this->everestData.magX1,
+                            this->everestData.magY1,
+                            this->everestData.magZ1,
+                            0.0f};
+
+    IMUData_Everest imu2 = {this->everestData.timeIMU2,
+                            this->everestData.gyroX2,
+                            this->everestData.gyroY2,
+                            this->everestData.gyroZ2,
+                            this->everestData.accelX2,
+                            this->everestData.accelY2,
+                            this->everestData.accelZ2,
+                            this->everestData.magX2,
+                            this->everestData.magY2,
+                            this->everestData.magZ2,
+                            0.0f};
+
+    BarosData baro1 = {this->everestData.timeBaro1, this->everestData.pressure1,
+                       0, 0};
+    BarosData baro2 = {this->everestData.timeBaro2, this->everestData.pressure2,
+                       0, 0};
+
+    this->tare(imu1, imu2, baro1, baro2);
+  }
+
+  if (haloInitialized == false) {
+    // Done tareing, initialize once
+    if (isTared) {
+      // Initialize HALO
+      halo = HALO();
+      // Set initial altitude to 1000 if it is zero (no baros in tareing)
+      if (this->Kinematics.initialAlt == 0) {
+        this->Kinematics.initialAlt = 1000;
+      }
+      halo.initializeHALO(this->Kinematics.initialAlt, &halo);
+      haloInitialized = true;
+
+      this->everestInitialized = 1;
+    }
+  }
+
+  return;
+}
 
 // --------------------------------------------------- END OF EVEREST
 #define MAX_LINE_LENGTH 1024
 
+#ifdef TEST_BUILD
 /**
  * Serves to just initialize structs
  */
@@ -1593,6 +1580,7 @@ int main() {
   openFiles();
 #endif
 
+  EverestTask everest = EverestTask();
   // read first line and preset the deltaTime to timestamp
   char line[MAX_LINE_LENGTH];
   std::clock_t start;
@@ -1619,11 +1607,11 @@ int main() {
     // Parse pressure readings
     float pressure = baroData[i][1];
 
-    IMUData sensorData = {
+    IMUData_Everest sensorData = {
         time, gyroX, gyroY, gyroZ, accelX, accelY, accelZ, magX, magY, magZ,
     };
 
-    IMUData sensorData2 = {
+    IMUData_Everest sensorData2 = {
         time, gyroX, gyroY, gyroZ, accelX, accelY, accelZ, magX, magY, magZ,
     };
 
@@ -1635,7 +1623,7 @@ int main() {
 
     // Print all sensor readings
     if (debug == RAW || debug == ALL) {
-      printf(
+      SOAR_PRINT(
           "Raw Time: %.6f s, Gyro: (%.6f, %.6f, %.6f) deg/s, Accel: (%.6f, "
           "%.6f, %.6f) g Pressure: (%.f, %.f, %.f, %.f)\n",
           time, sensorData.gyroX, sensorData.gyroY, sensorData.gyroZ,
@@ -1644,17 +1632,17 @@ int main() {
     }
 
     // get measurements (this will be done from subscribing to the sensors)
-    everest.IMU1_Measurements(sensorData, &everest);
-    everest.IMU2_Measurements(sensorData2, &everest);
-    everest.Baro1_Measurements(baro1, &everest);
-    everest.Baro2_Measurements(baro2, &everest);
-    everest.GPS_Measurements(findClosestTime(time), &everest);
+    everest.IMU1_Measurements(sensorData);
+    everest.IMU2_Measurements(sensorData2);
+    everest.Baro1_Measurements(baro1);
+    everest.Baro2_Measurements(baro2);
+    everest.GPS_Measurements(findClosestTime(time));
 
     // start timer for iteration
     start = std::clock();
 
     // calls the entirety of the power of HALO, peak modularization
-    std::vector<float> haloData = everest.QueueEverest(&everest);
+    std::vector<float> haloData = everest.QueueEverest(time);
 
     clock_t endTime = std::clock();
 
@@ -1674,3 +1662,5 @@ int main() {
 
   return 0;
 }
+
+#endif

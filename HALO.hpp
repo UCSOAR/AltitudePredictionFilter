@@ -10,15 +10,13 @@
 #include "KDTree.hpp"
 #include <deque>
 
-#ifdef HOME
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Cholesky"
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Dense"
-#endif
+#include "SystemDefines.hpp"
+#include "UARTDriver.hpp"
 
 // away
 #ifndef HOME
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Cholesky"
-#include "C:\Users\harry\Desktop\soar\eigen-3.4.0\eigen-3.4.0\Eigen\Dense"
+#include "Eigen\Cholesky"
+#include "Eigen\Dense"
 #endif
 
 using namespace Eigen;
@@ -62,6 +60,8 @@ struct Scenario {
   std::vector<float> measurement;
   bool isBeforeApogeeBool = true;
 
+  Measurement prediction{};
+
   // conversions between vector and array.
   inline std::array<float, 3> vec2arr(const std::vector<float> &v) {
     assert(v.size() == 3);
@@ -72,8 +72,8 @@ struct Scenario {
     return {a[0], a[1], a[2]};
   }
 
-  Scenario(std::vector<std::vector<float>> beforeList,
-           std::vector<std::vector<float>> afterList, int Name)
+  Scenario(std::vector<std::vector<float>> &beforeList,
+           std::vector<std::vector<float>> &afterList, int Name)
       : BeforeList(beforeList), AfterList(afterList), name(Name) {}
 
   // Function to find the vector and split the list
@@ -118,8 +118,10 @@ struct Scenario {
     std::array<float, 3> convertedMeasurement = vec2arr(measurement);
     pointIndex result;
     if (isBeforeApogeeBool) {
+      treeBefore.reset_last_nearest();
       result = treeBefore.nearest_pointIndex(convertedMeasurement);
     } else {
+      treeAfter.reset_last_nearest();
       result = treeAfter.nearest_pointIndex(convertedMeasurement);
     }
 
@@ -129,6 +131,9 @@ struct Scenario {
   void createTree() {
     std::vector<std::array<float, 3>> beforeArrayOfArrays;
     std::vector<std::array<float, 3>> afterArrayOfArrays;
+
+    beforeArrayOfArrays.reserve(BeforeList.size());
+    afterArrayOfArrays.reserve(AfterList.size());
 
     for (const auto &pt : BeforeList) {
       // Assuming BeforeList[i] has at least 3 elements
@@ -178,7 +183,9 @@ struct Scenario {
 
   /** finds vector at specified index **/
   std::vector<float> evaluateVectorAt(int index) {
-    return (*getLists())[index];
+    auto *lists = getLists();
+
+    return lists->at(index);
   }
 
   /** finds vector at specified time **/
@@ -218,6 +225,8 @@ class HALO {
   float getFAccel();
 
   float getGPSAlt();
+
+  bool gpsAvailable = 0;
 
   void setAlt(float gps_alt);
 
@@ -281,7 +290,8 @@ class HALO {
   bool isBeforeApogee(float acceleration, float velocity, float altitude,
                       float lastAltitude);
 
-  float deltaTime = 1.0 / 3;
+  // baseline rate of change
+  float deltaTime = 1.0 / 3.0f;
 
   void setDeltaTime(float deltaTime) { this->deltaTime = deltaTime; }
 
@@ -318,7 +328,8 @@ class HALO {
 
   std::vector<float> Halo_Input(HALO *haloPointer, bool isInitialized,
                                 float eAccelerationZ, float eVelocity,
-                                float eAltitude, float gpsAltitude, float time);
+                                float eAltitude, float gpsAltitude, float time,
+                                float deltaTime);
 
   // for predictNextValues
   int counterSigmaPoint = 0;
@@ -365,10 +376,8 @@ class HALO {
   VectorXf X_in;
   VectorXf X_pred;
 
+  // use REFRESH_RATE here somehow
   float timeStep = 1.0f / 3.0f;
-
-  // last time that a prediction was made. done to prevent multiple triggers.
-  int lastTriggerTime = -1;
 
   std::vector<float> prevGain1 = {0.5, 0.5, 0.5};
   std::vector<float> prevGain2 = {0.5, 0.5, 0.5};
